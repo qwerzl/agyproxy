@@ -1,0 +1,179 @@
+# agyproxy
+
+A tiny, fast, server-hostable **OpenAI-compatible API proxy** written in Rust that lets you use your own **Google Antigravity subscription** (Free, Google AI Pro, Google AI Ultra, or Gemini Enterprise) from any OpenAI-compatible tool, SDK, editor, or web UI.
+
+Instead of spoofing internal headers or reverse-engineering OAuth secrets, `agyproxy` drives Google's official **`agy acp`** (Agent Client Protocol JSON-RPC 2.0 server) over persistent, multiplexed stdio workers:
+
+- **Tiny Rust binary** (~2 MB stripped release build, minimal pure-Rust dependencies, low memory footprint).
+- **Use your own subscription**: Supports personal Google AI subscriptions (Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator, Claude Opus 5.5, Claude Sonnet 5.5), Gemini Enterprise, Application Default Credentials (`AGY_ADC_AUTH=true`), or `GEMINI_API_KEY`.
+- **Zero cold-start per request**: Keeps warm `agy acp` worker(s) alive and multiplexes isolated ACP sessions (`session/new` -> `session/prompt` -> `session/close`) concurrently.
+- **Locked-down by default for server hosting**: Launches an isolated zero-tool agent profile (`tools: []`, `commandExecutionPolicy: off`, `--sandbox`) and denies any host tool permission callbacks, so untrusted prompts cannot touch files or run commands on your server.
+- **Full OpenAI API workflow**:
+  - `GET /v1/models` & `GET /v1/models/{model}` (live subscription catalog + family aliases)
+  - `POST /v1/chat/completions` (`stream: true` SSE & `stream: false`, multi-turn history, `reasoning_effort`, `reasoning_content`, base64 `image_url` vision, `response_format` JSON mode, `tools` / `tool_calls` function calling, `stop`, `stream_options.include_usage`, and instant upstream turn cancellation on client disconnect)
+  - `POST /v1/responses` (OpenAI Responses API, streaming & non-streaming)
+  - `GET /v1/usage` (live 5-hour & weekly subscription quota limits JSON)
+  - `GET /health`
+- **Built-in Dioxus SSR Usage Dashboard (`/ui`)**:
+  - **Usage & Limits (`/ui`)**: Live **5-Hour Window** and **Weekly Window** quota bars & reset countdowns per model group (`Gemini Models`, `Claude and GPT models`), AI credits balance, proxy request/token counters, and recent request log.
+  - **Models & Setup (`/ui/models`)**: Live subscription catalog, OpenAI alias resolver (`gpt-4o`, `gpt-4o-mini`, `o3`), and copy-ready connection config.
+  - **API Key Gate (`/ui/login`)**: Protected by an `HttpOnly` session cookie whenever `AGYPROXY_API_KEY` is configured (can also be disabled with `--disable-ui`).
+
+---
+
+## Quick Start
+
+### 1. Install Antigravity CLI (`agy`)
+
+If `agy` is not already installed on your machine or Linux server:
+
+```bash
+curl -fsSL https://antigravity.google/cli/install.sh | bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+### 2. Build `agyproxy`
+
+```bash
+cargo build --release
+# Binary is at ./target/release/agyproxy
+```
+
+### 3. Authenticate Your Subscription
+
+On macOS or a remote SSH Linux server:
+
+```bash
+./target/release/agyproxy login
+```
+
+> Over SSH, `agy acp --login` prints a Google OAuth URL. Open it in your local browser, sign in with your Google account, and paste the verification code back into the SSH terminal.
+
+Verify everything is ready:
+
+```bash
+./target/release/agyproxy doctor
+./target/release/agyproxy usage
+./target/release/agyproxy models
+```
+
+### 4. Start the Server
+
+**Local machine:**
+
+```bash
+./target/release/agyproxy serve --bind 127.0.0.1:8080
+```
+
+**Remote server (protected with an API key):**
+
+```bash
+AGYPROXY_API_KEY="sk-my-secret-key" ./target/release/agyproxy serve --bind 0.0.0.0:8080
+```
+
+---
+
+## Usage Examples
+
+### `curl`
+
+```bash
+# List models on your subscription
+curl http://127.0.0.1:8080/v1/models \
+  -H "Authorization: Bearer sk-my-secret-key"
+
+# Non-streaming chat completion
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-my-secret-key" \
+  -d '{
+    "model": "gemini-4-carbon-high",
+    "messages": [
+      {"role": "system", "content": "Be concise."},
+      {"role": "user", "content": "Explain Rust ownership in two sentences."}
+    ]
+  }'
+
+# Streaming SSE with base model + reasoning_effort
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer sk-my-secret-key" \
+  -d '{
+    "model": "gemini-4-neon",
+    "reasoning_effort": "high",
+    "stream": true,
+    "messages": [{"role": "user", "content": "Write a haiku about Rust."}]
+  }'
+```
+
+### Python (`openai` SDK)
+
+```python
+from openai import OpenAI
+
+client = OpenAI(
+    base_url="http://127.0.0.1:8080/v1",
+    api_key="sk-my-secret-key",  # any non-empty string if --api-key is unset locally
+)
+
+stream = client.chat.completions.create(
+    model="claude-sonnet-5-5-high",
+    messages=[{"role": "user", "content": "Compare epoll and io_uring briefly."}],
+    stream=True,
+)
+for chunk in stream:
+    if chunk.choices and chunk.choices[0].delta.content:
+        print(chunk.choices[0].delta.content, end="", flush=True)
+```
+
+---
+
+## Hosting on a Linux Server
+
+### Option A: Docker Compose (Recommended for Headless Linux)
+
+`agy` stores OAuth tokens in the OS secret keyring. The included [`Dockerfile`](./Dockerfile) and [`deploy/docker-entrypoint.sh`](./deploy/docker-entrypoint.sh) automatically configure a headless D-Bus + unlocked `gnome-keyring` persisted in `/data`:
+
+```bash
+# 1. Start the container
+AGYPROXY_API_KEY="sk-your-strong-key" docker compose up -d --build
+
+# 2. Authenticate once with your personal Google subscription (persists in volume)
+docker compose exec -it agyproxy /usr/local/bin/docker-entrypoint.sh agyproxy login
+
+# 3. Restart or verify health
+curl http://127.0.0.1:8080/health
+```
+
+### Option B: Bare-Metal Linux + `systemd`
+
+1. Install `agy` and copy `target/release/agyproxy` to `/usr/local/bin/agyproxy`.
+2. On headless Linux without a desktop keyring, ensure `dbus-user-session` and `gnome-keyring` are installed (or use `AGY_ADC_AUTH=true` for Google Cloud ADC).
+3. Run `agyproxy login` once as your service user, then install [`deploy/agyproxy.service`](./deploy/agyproxy.service):
+
+```bash
+sudo cp deploy/agyproxy.service /etc/systemd/system/agyproxy.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now agyproxy
+```
+
+---
+
+## Configuration Reference
+
+All flags have matching environment variables:
+
+| Flag | Env Var | Default | Description |
+| --- | --- | --- | --- |
+| `-b, --bind` | `AGYPROXY_BIND` | `127.0.0.1:8080` | Listen `ip:port` |
+| `--api-key` | `AGYPROXY_API_KEY` | _(unset)_ | Comma-separated Bearer key(s) required on `/v1/*` |
+| `--agy-bin` | `AGY_BIN` | `agy` | Path to the `agy` CLI executable |
+| `--default-model` | `AGYPROXY_DEFAULT_MODEL` | _(subscription default)_ | Fallback model when `model` is omitted or an OpenAI alias (`gpt-4o`) is used |
+| `--workers` | `AGYPROXY_WORKERS` | `1` | Number of persistent `agy acp` processes in the pool |
+| `--max-concurrent` | `AGYPROXY_MAX_CONCURRENT` | `32` | Max simultaneous in-flight completions |
+| `--request-timeout-secs` | `AGYPROXY_REQUEST_TIMEOUT_SECS` | `600` | Per-request timeout in seconds (`0` = unlimited) |
+| `--strict-models` | `AGYPROXY_STRICT_MODELS` | `false` | Reject OpenAI alias names (`gpt-4o`, `gpt-4o-mini`, `o3`) instead of mapping them |
+| `--include-reasoning` | `AGYPROXY_INCLUDE_REASONING` | `true` | Emit `reasoning_content` when thought chunks are streamed |
+| `--enable-agent-tools` | `AGYPROXY_ENABLE_AGENT_TOOLS` | `false` | Opt in to local `agy` agent tools (keep `false` on servers) |
+| `--max-body-mib` | `AGYPROXY_MAX_BODY_MIB` | `32` | Max HTTP JSON body size in MiB |
+| `--disable-ui` | `AGYPROXY_DISABLE_UI` | `false` | Disable the built-in Dioxus SSR Web UI (`/ui`) |

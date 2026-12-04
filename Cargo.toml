@@ -1,0 +1,36 @@
+[package]
+name = "agyproxy"
+version = "0.1.0"
+edition = "2024"
+description = "Lightweight OpenAI-compatible API proxy for Google Antigravity subscriptions via official agy ACP"
+license = "MIT"
+repository = "https://github.com/qwerzl/agyproxy"
+
+[dependencies]
+axum = "0.8"
+clap = { version = "4.5", features = ["derive", "env"] }
+dioxus = { version = "0.7", default-features = false, features = ["html", "hooks", "macro", "signals"] }
+dioxus-ssr = "0.7"
+futures-core = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.44", features = [
+    "fs",
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt-multi-thread",
+    "signal",
+    "sync",
+    "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
