@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 
 use axum::Form;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use dioxus::prelude::*;
 
 use crate::accounts::UsageSnapshot;
 use crate::acp::CatalogSnapshot;
+use crate::error::ApiError;
+use crate::keys::KeyInfo;
 use crate::quota::{QuotaBucket, QuotaGroup};
-use crate::server::{AppState, SESSION_COOKIE_NAME, is_request_authorized};
+use crate::server::{AppState, SESSION_COOKIE_NAME, is_portal_authorized};
 use crate::telemetry::{
     RequestLogEntry, TelemetrySnapshot, format_compact_int, format_uptime, format_utc_hms,
 };
@@ -86,7 +88,7 @@ pub async fn ui_login_get(
     headers: HeaderMap,
     Query(q): Query<LoginQuery>,
 ) -> Response {
-    if is_request_authorized(&state, &headers) {
+    if is_portal_authorized(&state, &headers) {
         return Redirect::to("/ui").into_response();
     }
     render_page(LoginPage, LoginPageProps { error_msg: q.error }).into_response()
@@ -94,10 +96,7 @@ pub async fn ui_login_get(
 
 pub async fn ui_login_post(State(state): State<AppState>, Form(form): Form<LoginForm>) -> Response {
     let trimmed = form.api_key.trim();
-    let valid = state
-        .api_keys
-        .iter()
-        .any(|expected| crate::server::constant_time_eq(expected.as_bytes(), trimmed.as_bytes()));
+    let valid = state.is_admin_key(trimmed);
 
     if !valid {
         return Redirect::to("/ui/login?error=Invalid+API+key").into_response();
@@ -126,7 +125,7 @@ pub async fn ui_overview(
     headers: HeaderMap,
     Query(q): Query<OverviewQuery>,
 ) -> Response {
-    if !is_request_authorized(&state, &headers) {
+    if !is_portal_authorized(&state, &headers) {
         return Redirect::to("/ui/login").into_response();
     }
     let force_refresh = q
@@ -159,7 +158,7 @@ pub async fn ui_overview(
             quota_err,
             telemetry,
             active_requests: state.accounts.active_requests(),
-            auth_protected: !state.api_keys.is_empty(),
+            auth_protected: state.auth_required(),
         },
     )
     .into_response()
@@ -170,7 +169,7 @@ pub async fn ui_dashboard_partial(
     headers: HeaderMap,
     Query(q): Query<OverviewQuery>,
 ) -> Response {
-    if !is_request_authorized(&state, &headers) {
+    if !is_portal_authorized(&state, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let force_refresh = q
@@ -196,7 +195,7 @@ pub async fn ui_dashboard_partial(
 }
 
 pub async fn ui_clear_logs(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    if !is_request_authorized(&state, &headers) {
+    if !is_portal_authorized(&state, &headers) {
         return Redirect::to("/ui/login").into_response();
     }
     state.telemetry.clear_logs();
@@ -208,7 +207,7 @@ pub async fn ui_models(
     headers: HeaderMap,
     Query(q): Query<ModelsQuery>,
 ) -> Response {
-    if !is_request_authorized(&state, &headers) {
+    if !is_portal_authorized(&state, &headers) {
         return Redirect::to("/ui/login").into_response();
     }
     let (catalog, catalog_err) = match state.accounts.catalog_snapshot().await {
@@ -251,11 +250,95 @@ pub async fn ui_models(
             catalog,
             catalog_err,
             configured_default: state.default_model.clone(),
-            auth_protected: !state.api_keys.is_empty(),
+            auth_protected: state.auth_required(),
             strict_models: state.strict_models,
             probe_input,
             effort_input,
             probe_result,
+        },
+    )
+    .into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct CreateKeyForm {
+    name: String,
+    csrf_token: String,
+}
+
+#[derive(serde::Deserialize)]
+pub struct RevokeKeyForm {
+    csrf_token: String,
+}
+
+fn authorize_key_change(
+    state: &AppState,
+    headers: &HeaderMap,
+    token: &str,
+) -> Result<(), ApiError> {
+    if state.api_keys.is_empty() || !is_portal_authorized(state, headers) {
+        return Err(ApiError::unauthorized(
+            "Sign in to the portal to manage API keys.",
+        ));
+    }
+    if !crate::server::constant_time_eq(state.managed_keys.csrf_token.as_bytes(), token.as_bytes())
+    {
+        let mut error = ApiError::bad_request(
+            "This form has expired. Refresh the API Keys page and try again.",
+        );
+        error.status = StatusCode::FORBIDDEN;
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub async fn ui_keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if !is_portal_authorized(&state, &headers) {
+        return Redirect::to("/ui/login").into_response();
+    }
+    render_keys(&state, None, None).await
+}
+
+pub async fn ui_create_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateKeyForm>,
+) -> Response {
+    if let Err(error) = authorize_key_change(&state, &headers, &form.csrf_token) {
+        return error.into_response();
+    }
+    match state.managed_keys.create(&form.name).await {
+        Ok(secret) => render_keys(&state, Some(secret), None).await,
+        Err(error) => {
+            let status = error.status;
+            (status, render_keys(&state, None, Some(error.message)).await).into_response()
+        }
+    }
+}
+
+pub async fn ui_revoke_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RevokeKeyForm>,
+) -> Result<Redirect, ApiError> {
+    authorize_key_change(&state, &headers, &form.csrf_token)?;
+    state.managed_keys.revoke(id).await?;
+    Ok(Redirect::to("/ui/keys"))
+}
+
+async fn render_keys(state: &AppState, secret: Option<String>, error: Option<String>) -> Response {
+    let catalog = state.accounts.catalog_snapshot().await.ok();
+    render_page(
+        ApiKeysPage,
+        ApiKeysPageProps {
+            catalog,
+            keys: state.managed_keys.list(),
+            enabled: state.managed_keys.enabled() && !state.api_keys.is_empty(),
+            auth_protected: state.auth_required(),
+            csrf_token: state.managed_keys.csrf_token.clone(),
+            secret,
+            error,
         },
     )
     .into_response()
@@ -269,6 +352,7 @@ pub async fn ui_models(
 enum NavTab {
     Usage,
     Models,
+    Keys,
 }
 
 #[component]
@@ -316,6 +400,11 @@ fn Shell(
                                 href: "/ui/models",
                                 class: if active == NavTab::Models { "nav-link active" } else { "nav-link" },
                                 "Models & Setup"
+                            }
+                            a {
+                                href: "/ui/keys",
+                                class: if active == NavTab::Keys { "nav-link active" } else { "nav-link" },
+                                "API Keys"
                             }
                         }
                     }
@@ -783,7 +872,7 @@ fn ModelsAndSetupPage(props: ModelsAndSetupPageProps) -> Element {
 
     let v1_url = format!("{}/v1", props.origin);
     let key_placeholder = if props.auth_protected {
-        "<YOUR_AGYPROXY_API_KEY>"
+        "<YOUR_API_KEY>"
     } else {
         "local-dev"
     };
@@ -831,6 +920,12 @@ fn ModelsAndSetupPage(props: ModelsAndSetupPageProps) -> Element {
                         div { class: "kv-row",
                             dt { "Default Model" }
                             dd { code { "{active_default}" } }
+                        }
+                        if props.auth_protected {
+                            div { class: "kv-row",
+                                dt { "API Key" }
+                                dd { a { href: "/ui/keys", "Create or manage keys" } }
+                            }
                         }
                         div { class: "kv-row",
                             dt { "Supported Routes" }
@@ -938,6 +1033,112 @@ fn ModelsAndSetupPage(props: ModelsAndSetupPageProps) -> Element {
                     }
                 }
             }
+        }
+    }
+}
+
+// ============================================================================
+// API Keys (`/ui/keys`)
+// ============================================================================
+
+#[derive(Clone, PartialEq, Props)]
+struct ApiKeysPageProps {
+    catalog: Option<CatalogSnapshot>,
+    keys: Vec<KeyInfo>,
+    enabled: bool,
+    auth_protected: bool,
+    csrf_token: String,
+    secret: Option<String>,
+    error: Option<String>,
+}
+
+#[component]
+fn ApiKeysPage(props: ApiKeysPageProps) -> Element {
+    rsx! {
+        Shell {
+            title: "API Keys".to_string(),
+            active: NavTab::Keys,
+            tier: props.catalog.as_ref().and_then(|catalog| catalog.subscription_tier.clone()),
+            agy_version: props.catalog.as_ref().map(|catalog| catalog.agy_version.clone()),
+            healthy: props.catalog.is_some(),
+            auth_protected: props.auth_protected,
+
+            div { class: "page-header",
+                div {
+                    h1 { "API Keys" }
+                    p { class: "muted", "Create a separate key for each app. Revoked keys stop working immediately." }
+                }
+            }
+            if let Some(error) = props.error {
+                div { class: "alert error", role: "alert", "{error}" }
+            }
+            if let Some(secret) = props.secret {
+                section { class: "card stack-md", role: "status",
+                    h2 { "Your new API key" }
+                    p { "Copy this key now. It won't be shown again." }
+                    div { class: "field",
+                        label { r#for: "new-api-key", "API key" }
+                        input { id: "new-api-key", class: "mono", r#type: "text", readonly: true, value: "{secret}", autocomplete: "off" }
+                    }
+                    div { class: "row-gap-sm",
+                        button { r#type: "button", class: "btn-primary", "data-copy": "{secret}", "Copy key" }
+                        a { href: "/ui/keys", class: "btn-ghost", "Done" }
+                    }
+                }
+            }
+            if props.enabled {
+                section { class: "card stack-md",
+                    h2 { "Create a key" }
+                    form { method: "post", action: "/ui/keys", class: "key-create-form",
+                        input { r#type: "hidden", name: "csrf_token", value: "{props.csrf_token}" }
+                        div { class: "field",
+                            label { r#for: "key-name", "Key name" }
+                            input { id: "key-name", name: "name", r#type: "text", placeholder: "e.g. Open WebUI", required: true, maxlength: "80", autocomplete: "off" }
+                        }
+                        button { r#type: "submit", class: "btn-primary", "Create key" }
+                    }
+                    p { class: "muted small-text", "Use these keys with the OpenAI-compatible API. Portal access is managed separately." }
+                }
+            } else {
+                div { class: "alert warn", "Key management is not enabled on this server. Configure a writable API key store and a portal administrator key." }
+            }
+            section { class: "card",
+                div { class: "card-header", h2 { "Your keys" } }
+                if props.keys.is_empty() {
+                    p { class: "muted", "No API keys yet. Create one above to connect an app." }
+                } else {
+                    div { class: "table-wrap",
+                        table { class: "data-table",
+                            thead { tr { th { "Name" } th { "Key" } th { "Created" } th { "Status" } th { "Actions" } } }
+                            tbody {
+                                for key in props.keys {
+                                    tr {
+                                        td { "{key.name}" }
+                                        td { code { "{key.prefix}…" } }
+                                        td { time { "data-timestamp": "{key.created_at}", "{format_utc_hms(key.created_at)}" } }
+                                        td {
+                                            if key.revoked_at.is_some() {
+                                                span { class: "pill neutral", "Revoked" }
+                                            } else {
+                                                span { class: "pill emerald", "Active" }
+                                            }
+                                        }
+                                        td {
+                                            if key.revoked_at.is_none() && props.enabled {
+                                                form { method: "post", action: "/ui/keys/{key.id}/revoke", "data-confirm": "Revoke this key? Apps using it will lose API access immediately.",
+                                                    input { r#type: "hidden", name: "csrf_token", value: "{props.csrf_token}" }
+                                                    button { r#type: "submit", class: "btn-ghost btn-sm", "aria-label": "Revoke key {key.name}", "Revoke" }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            p { class: "muted small-text", "Your existing server-configured key stays active and is managed through server configuration." }
         }
     }
 }
@@ -1316,6 +1517,8 @@ button, .btn-primary, .btn-ghost, .btn-copy {
 .btn-copy:hover { color: var(--text); }
 .full-width { width: 100%; }
 .inline-form { display: inline; }
+.key-create-form { display: flex; align-items: flex-end; gap: 12px; flex-wrap: wrap; }
+.key-create-form .field { flex: 1; min-width: 180px; }
 
 input[type="text"], input[type="password"], select {
   width: 100%;
@@ -1368,6 +1571,15 @@ input:focus, select:focus {
 
 const COMMON_JS: &str = r#"
 (function() {
+  document.querySelectorAll('time[data-timestamp]').forEach(function(el) {
+    const date = new Date(Number(el.dataset.timestamp) * 1000);
+    el.dateTime = date.toISOString();
+    el.textContent = date.toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'});
+  });
+  document.addEventListener('submit', function(e) {
+    const message = e.target.getAttribute('data-confirm');
+    if (message && !window.confirm(message)) e.preventDefault();
+  });
   const saved = localStorage.getItem('agyproxy_theme');
   if (saved) document.documentElement.setAttribute('data-theme', saved);
 

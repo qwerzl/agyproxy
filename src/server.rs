@@ -19,6 +19,7 @@ use crate::accounts::{AccountPool, UsageSnapshot};
 use crate::acp::{AcpStreamEvent, AcpUsage};
 use crate::config::ServeArgs;
 use crate::error::ApiError;
+use crate::keys::KeyStore;
 use crate::openai::{
     AssistantResponseMessage, ChatChoice, ChatChunkChoice, ChatCompletionChunk,
     ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage, MessageContent,
@@ -41,10 +42,23 @@ pub struct AppState {
     pub accounts: Arc<AccountPool>,
     pub telemetry: Arc<TelemetryStore>,
     pub api_keys: Arc<Vec<String>>,
+    pub managed_keys: Arc<KeyStore>,
     pub default_model: Option<String>,
     pub strict_models: bool,
     pub include_reasoning: bool,
     pub ui_enabled: bool,
+}
+
+impl AppState {
+    pub fn auth_required(&self) -> bool {
+        !self.api_keys.is_empty() || self.managed_keys.enabled()
+    }
+
+    pub fn is_admin_key(&self, provided: &str) -> bool {
+        self.api_keys
+            .iter()
+            .any(|expected| constant_time_eq(expected.as_bytes(), provided.as_bytes()))
+    }
 }
 
 pub fn build_router(state: AppState, args: &ServeArgs) -> Router {
@@ -82,8 +96,11 @@ pub fn build_router(state: AppState, args: &ServeArgs) -> Router {
             .route("/ui/partials/dashboard", get(ui::ui_dashboard_partial))
             .route("/ui/logs/clear", post(ui::ui_clear_logs))
             .route("/ui/models", get(ui::ui_models))
+            .route("/ui/keys", get(ui::ui_keys).post(ui::ui_create_key))
+            .route("/ui/keys/{id}/revoke", post(ui::ui_revoke_key))
             .route("/ui/login", get(ui::ui_login_get).post(ui::ui_login_post))
-            .route("/ui/logout", post(ui::ui_logout_post));
+            .route("/ui/logout", post(ui::ui_logout_post))
+            .layer(middleware::from_fn(portal_cache_middleware));
         router = router.merge(ui_routes);
     }
 
@@ -125,29 +142,44 @@ fn attach_cors_headers(headers: &mut HeaderMap) {
     );
 }
 
-pub fn is_request_authorized(state: &AppState, headers: &HeaderMap) -> bool {
-    if state.api_keys.is_empty() {
+pub fn is_portal_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    if !state.auth_required() {
         return true;
     }
 
     if let Some(provided) = extract_bearer_or_header_key(headers)
-        && state
-            .api_keys
-            .iter()
-            .any(|expected| constant_time_eq(expected.as_bytes(), provided.as_bytes()))
+        && state.is_admin_key(provided)
     {
         return true;
     }
 
     let cookies = ui::parse_cookies(headers);
     if let Some(cookie_key) = cookies.get(SESSION_COOKIE_NAME) {
-        return state
-            .api_keys
-            .iter()
-            .any(|expected| constant_time_eq(expected.as_bytes(), cookie_key.as_bytes()));
+        return state.is_admin_key(cookie_key);
     }
 
     false
+}
+
+async fn portal_cache_middleware(req: Request, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    response
+        .headers_mut()
+        .insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    response
+}
+
+fn is_api_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    !state.auth_required()
+        || extract_bearer_or_header_key(headers)
+            .is_some_and(|token| state.is_admin_key(token) || state.managed_keys.accepts(token))
 }
 
 async fn auth_middleware(
@@ -155,7 +187,7 @@ async fn auth_middleware(
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if is_request_authorized(&state, req.headers()) {
+    if is_api_authorized(&state, req.headers()) {
         return Ok(next.run(req).await);
     }
 
@@ -238,7 +270,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
                 "active_requests": state.accounts.active_requests(),
                 "total_requests": snap.total_requests,
                 "uptime_secs": snap.uptime_secs,
-                "auth_protected": !state.api_keys.is_empty(),
+                "auth_protected": state.auth_required(),
                 "web_ui": if state.ui_enabled { Some("/ui") } else { None::<&str> },
             })),
         ),

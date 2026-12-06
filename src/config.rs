@@ -70,6 +70,10 @@ pub struct ServeArgs {
     )]
     pub api_keys: Vec<String>,
 
+    /// Writable JSON file for API keys created and revoked through the portal
+    #[arg(long, env = "AGYPROXY_API_KEYS_FILE")]
+    pub api_keys_file: Option<PathBuf>,
+
     /// Path or command name for the Antigravity CLI binary
     #[arg(long, env = "AGY_BIN", default_value = "agy")]
     pub agy_bin: String,

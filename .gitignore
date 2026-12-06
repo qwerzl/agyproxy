@@ -3,3 +3,4 @@
 *.log
 .env
 .agyproxy-runtime/
+api-keys.json

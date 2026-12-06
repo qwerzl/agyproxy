@@ -8,6 +8,7 @@ services:
     environment:
       AGYPROXY_BIND: "0.0.0.0:8080"
       AGYPROXY_API_KEY: "${AGYPROXY_API_KEY:-change-me-secret-key}"
+      AGYPROXY_API_KEYS_FILE: "/data/api-keys.json"
       AGYPROXY_WORKERS: "1"
     volumes:
       - agyproxy-data:/data

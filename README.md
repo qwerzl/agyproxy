@@ -17,6 +17,7 @@ Instead of spoofing internal headers or reverse-engineering OAuth secrets, `agyp
 - **Built-in Dioxus SSR Usage Dashboard (`/ui`)**:
   - **Usage & Limits (`/ui`)**: Live **5-Hour Window** and **Weekly Window** quota bars & reset countdowns per model group (`Gemini Models`, `Claude and GPT models`), AI credits balance, proxy request/token counters, and recent request log.
   - **Models & Setup (`/ui/models`)**: Live subscription catalog, OpenAI alias resolver (`gpt-4o`, `gpt-4o-mini`, `o3`), and copy-ready connection config.
+  - **API Keys (`/ui/keys`)**: Create named client keys, copy each new key once, and revoke keys without restarting. Only hashes are stored.
   - **API Key Gate (`/ui/login`)**: Protected by an `HttpOnly` session cookie whenever `AGYPROXY_API_KEY` is configured (can also be disabled with `--disable-ui`).
 
 ---
@@ -203,6 +204,42 @@ terms still apply to proxying and account rotation.
 Development tests require Python 3 for the local fake CLI/ACP fixture. They do
 not call Google or consume subscription quota.
 
+## API key management
+
+Set `AGYPROXY_API_KEYS_FILE` to a writable JSON file, then open **API Keys** in
+the portal. Create a named key for each app, copy the full key when it is created,
+and revoke it when it is no longer needed. Creation and revocation take effect
+without restarting the proxy. The list shows masked prefixes, creation dates,
+and active or revoked status; full keys cannot be retrieved later.
+
+```sh
+AGYPROXY_API_KEY="your-existing-admin-key" \
+AGYPROXY_API_KEYS_FILE="/var/lib/agyproxy/api-keys.json" \
+agyproxy serve
+```
+
+The store keeps SHA-256 hashes of random 256-bit keys, uses atomic writes and
+owner-only file permissions on Unix, and survives service restarts. Its parent
+directory must already exist and be writable by the service user. Run one proxy
+process per store file; it is not a shared database for multiple instances.
+
+Managed keys authorize `Authorization: Bearer <key>` or `X-API-Key` on the API.
+They cannot sign into the portal or manage other keys. Browser cookies do not
+authorize the model API. Existing `AGYPROXY_API_KEY` keys remain active and are
+managed through server configuration; they provide portal administration for
+standalone installs. The NixOS deployment keeps portal access behind Kanidm and
+stores managed keys in `/var/lib/agyproxy/api-keys.json`.
+
+Revocation blocks new requests; requests already running can finish. To rotate
+a key, create its replacement, update the app, then revoke the old key.
+
+Run the HTTP security and restart checks with a local fake CLI:
+
+```sh
+cargo build --locked
+python3 tests/test_key_management.py target/debug/agyproxy
+```
+
 ## Configuration Reference
 
 All flags have matching environment variables:
@@ -211,6 +248,7 @@ All flags have matching environment variables:
 | --- | --- | --- | --- |
 | `-b, --bind` | `AGYPROXY_BIND` | `127.0.0.1:8080` | Listen `ip:port` |
 | `--api-key` | `AGYPROXY_API_KEY` | _(unset)_ | Comma-separated Bearer key(s) required on `/v1/*` |
+| `--api-keys-file` | `AGYPROXY_API_KEYS_FILE` | _(unset)_ | Persistent store for named API keys managed through `/ui/keys` |
 | `--agy-bin` | `AGY_BIN` | `agy` | Path to the `agy` CLI executable |
 | `--default-model` | `AGYPROXY_DEFAULT_MODEL` | _(subscription default)_ | Fallback model when `model` is omitted or an OpenAI alias (`gpt-4o`) is used |
 | `--workers` | `AGYPROXY_WORKERS` | `1` | Number of persistent `agy acp` processes in the pool |

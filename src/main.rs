@@ -2,6 +2,7 @@ mod accounts;
 mod acp;
 mod config;
 mod error;
+mod keys;
 mod openai;
 mod quota;
 mod server;
@@ -22,6 +23,7 @@ use tracing_subscriber::EnvFilter;
 use crate::accounts::AccountPool;
 use crate::acp::AcpPool;
 use crate::config::{AgyArgs, Cli, Command, LoginArgs, ServeArgs};
+use crate::keys::KeyStore;
 use crate::quota::QuotaStore;
 use crate::server::{AppState, build_router};
 use crate::telemetry::TelemetryStore;
@@ -61,7 +63,8 @@ fn init_tracing() {
 
 async fn run_serve(args: ServeArgs) -> Result<(), String> {
     let api_keys = args.normalized_api_keys();
-    if !args.bind.ip().is_loopback() && api_keys.is_empty() {
+    let managed_keys = KeyStore::load(args.api_keys_file.clone())?;
+    if !args.bind.ip().is_loopback() && api_keys.is_empty() && !managed_keys.enabled() {
         warn!(
             bind = %args.bind,
             "Server is binding to a non-loopback address WITHOUT `--api-key` / `AGYPROXY_API_KEY`! Anyone who can reach this port can use your Antigravity quota."
@@ -97,6 +100,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         accounts,
         telemetry: Arc::new(TelemetryStore::new()),
         api_keys: Arc::new(api_keys),
+        managed_keys,
         default_model: args.default_model.clone(),
         strict_models: args.strict_models,
         include_reasoning: args.include_reasoning,
@@ -118,7 +122,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         listen = %args.bind,
         openai_base_url = %format!("http://{}/v1", args.bind),
         web_ui = %web_ui,
-        auth_required = !args.normalized_api_keys().is_empty(),
+        auth_required = !args.normalized_api_keys().is_empty() || args.api_keys_file.is_some(),
         workers = args.workers.max(1),
         "agyproxy listening"
     );
