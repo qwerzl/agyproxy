@@ -133,17 +133,30 @@ for chunk in stream:
 
 ### Option A: Docker Compose (Recommended for Headless Linux)
 
-`agy` stores OAuth tokens in the OS secret keyring. The included [`Dockerfile`](./Dockerfile) and [`deploy/docker-entrypoint.sh`](./deploy/docker-entrypoint.sh) automatically configure a headless D-Bus + unlocked `gnome-keyring` persisted in `/data`:
+The final image uses Google's digest-pinned `distroless/cc-debian13` base, with
+no shell, package manager, or download tools. Builds support Linux amd64 and arm64
+and bundle the official Antigravity CLI 1.5.25 with verified release checksums.
+
+`agy` stores OAuth tokens in the OS secret keyring. The included [`Dockerfile`](./Dockerfile) and native Rust [entrypoint](./deploy/docker-entrypoint.rs) configure a headless D-Bus session and unlocked `gnome-keyring`, persisted in `/data`:
 
 ```bash
 # 1. Start the container
 AGYPROXY_API_KEY="sk-your-strong-key" docker compose up -d --build
 
 # 2. Authenticate once with your personal Google subscription (persists in volume)
-docker compose exec -it agyproxy /usr/local/bin/docker-entrypoint.sh agyproxy login
+docker compose exec -it agyproxy /usr/local/bin/docker-entrypoint agyproxy login
 
 # 3. Restart or verify health
 curl http://127.0.0.1:8080/health
+```
+
+The image targets the default API-only mode. Shell-based agent tools are unavailable.
+To check the runtime and credential persistence without a Google sign-in:
+
+```sh
+docker build -t agyproxy:distroless .
+docker build --target runtime-deps -t agyproxy:runtime-deps .
+python3 tests/test_distroless_image.py agyproxy:distroless agyproxy:runtime-deps
 ```
 
 ### Option B: Bare-Metal Linux + `systemd`
