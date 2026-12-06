@@ -99,6 +99,61 @@ fn reply(events: &[AcpStreamEvent]) -> String {
 }
 
 #[tokio::test]
+async fn provider_suspension_is_an_error_without_replaying_the_request() {
+    for behavior in ["disabled", "disabled_rpc"] {
+        let fixture = Fixture::new(&[ready(behavior), ready("ok")]);
+        let pool = fixture.pool().await;
+        let events = collect(&pool, "gemini-test").await;
+        assert_eq!(reply(&events), "");
+        assert!(matches!(events.as_slice(), [AcpStreamEvent::Error(error)]
+            if error.code == Some("antigravity_account_disabled") && error.status == StatusCode::SERVICE_UNAVAILABLE));
+        assert_eq!(fixture.prompts(1), 0);
+        let status = pool.usage(false).await.unwrap();
+        assert!(status.accounts[0].quota.is_none());
+        assert!(
+            status.accounts[0]
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("disabled")
+        );
+        assert!(status.accounts[0].last_models.is_empty());
+        assert!(pool.accounts[0].catalog().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn short_normal_text_matching_denial_prefix_is_preserved() {
+    let fixture = Fixture::new(&[ready("prefix")]);
+    assert_eq!(
+        reply(&collect(&fixture.pool().await, "gemini-test").await),
+        "This"
+    );
+}
+
+#[tokio::test]
+async fn configured_disabled_account_is_never_started_or_polled() {
+    let fixture = Fixture::new(&[ready("ok"), ready("ok")]);
+    let path = fixture.0.join("accounts.json");
+    let mut accounts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    accounts[0]["disabled_reason"] = json!("Provider suspension, awaiting appeal");
+    accounts[0]["agy_bin"] = json!("/does/not/exist");
+    std::fs::write(path, accounts.to_string()).unwrap();
+    let pool = fixture.pool().await;
+    assert_eq!(reply(&collect(&pool, "gemini-test").await), "account-1");
+    let status = pool.usage(false).await.unwrap();
+    assert!(status.accounts[0].quota.is_none());
+    assert!(
+        status.accounts[0]
+            .error
+            .as_ref()
+            .unwrap()
+            .contains("awaiting appeal")
+    );
+}
+
+#[tokio::test]
 async fn skips_either_exhausted_window_but_keeps_other_pool_on_primary() {
     for window in 0..2 {
         let mut primary = ready("ok");
@@ -198,12 +253,14 @@ async fn client_disconnect_cancels_the_actual_upstream_session() {
 
 #[tokio::test]
 async fn unknown_quota_and_missing_models_are_not_treated_as_available() {
-    let mut primary = ready("ok");
-    primary["quota"] = json!([]);
-    let fixture = Fixture::new(&[primary, ready("ok")]);
-    let pool = fixture.pool().await;
-    assert_eq!(reply(&collect(&pool, "gemini-test").await), "account-1");
-    assert_eq!(fixture.prompts(0), 0);
+    for quota in [json!([]), json!([[1.0], [1.0, 1.0]])] {
+        let mut primary = ready("ok");
+        primary["quota"] = quota;
+        let fixture = Fixture::new(&[primary, ready("ok")]);
+        let pool = fixture.pool().await;
+        assert_eq!(reply(&collect(&pool, "gemini-test").await), "account-1");
+        assert_eq!(fixture.prompts(0), 0);
+    }
 }
 
 #[tokio::test]

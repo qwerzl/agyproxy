@@ -93,7 +93,11 @@ struct RpcError {
 impl RpcError {
     fn into_api_error(self) -> ApiError {
         let lower = self.message.to_ascii_lowercase();
-        if lower.contains("quota")
+        if lower.contains("tos_violation")
+            || (lower.contains("disabled") && lower.contains("terms of service"))
+        {
+            ApiError::account_disabled(self.message)
+        } else if lower.contains("quota")
             || lower.contains("rate limit")
             || lower.contains("rate_limit")
             || lower.contains("resource_exhausted")

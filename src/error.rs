@@ -76,6 +76,15 @@ impl ApiError {
         }
     }
 
+    pub fn account_disabled(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            message: message.into(),
+            error_type: "server_error",
+            code: Some("antigravity_account_disabled"),
+        }
+    }
+
     pub fn timeout(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::GATEWAY_TIMEOUT,

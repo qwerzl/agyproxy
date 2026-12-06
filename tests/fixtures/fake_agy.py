@@ -42,6 +42,15 @@ for line in sys.stdin:
         with (root / 'prompts').open('a') as log:
             log.write('prompt\n')
         behavior = config.get('behavior', 'ok')
+        if behavior in ('disabled', 'prefix'):
+            chunks = ['\n', '⚠ This ser', 'vice has been disabled in this account for violation of Terms of Service.'] if behavior == 'disabled' else ['Th', 'is']
+            for chunk in chunks:
+                emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
+                    'sessionId': 'test', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': chunk}}
+                }})
+        if behavior == 'disabled_rpc':
+            emit({'jsonrpc': '2.0', 'id': request['id'], 'error': {'code': -32000, 'message': 'TOS_VIOLATION: account disabled'}})
+            continue
         if behavior in ('ok', 'partial', 'hang'):
             emit({'jsonrpc': '2.0', 'method': 'session/update', 'params': {
                 'sessionId': 'test', 'update': {'sessionUpdate': 'agent_message_chunk', 'content': {'type': 'text', 'text': root.name}}

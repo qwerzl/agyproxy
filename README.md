@@ -192,6 +192,11 @@ If all accounts are exhausted, clients receive a rate-limit error.
 
 The dashboard and `/v1/usage` show each account's windows, errors, and last-used
 models. Original top-level usage fields continue to describe the primary account.
+Google's account-suspension responses return `antigravity_account_disabled`
+instead of successful assistant text. That account remains unavailable until
+the proxy restarts; the denied request is never replayed on another account.
+To exclude an account persistently while retaining its dashboard entry, set
+`"disabled_reason": "Provider suspension, awaiting appeal"` in its account entry.
 Use only accounts you control and are authorized to use; Google's subscription
 terms still apply to proxying and account rotation.
 

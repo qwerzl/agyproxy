@@ -23,6 +23,8 @@ struct AccountConfig {
     agy_bin: String,
     #[serde(default)]
     runtime_dir: Option<PathBuf>,
+    #[serde(default)]
+    disabled_reason: Option<String>,
 }
 
 struct Account {
@@ -31,10 +33,20 @@ struct Account {
     quota: QuotaStore,
     catalog_error: tokio::sync::Mutex<Option<(Instant, ApiError)>>,
     cooldowns: Mutex<HashMap<bool, Instant>>,
+    disabled_reason: Mutex<Option<String>>,
 }
 
 impl Account {
+    fn disabled_error(&self) -> Option<ApiError> {
+        self.disabled_reason.lock().unwrap().as_ref().map(|reason| {
+            ApiError::account_disabled(format!("Account {} unavailable: {reason}", self.name))
+        })
+    }
+
     async fn catalog(&self) -> Result<CatalogSnapshot, ApiError> {
+        if let Some(error) = self.disabled_error() {
+            return Err(error);
+        }
         let mut cached_error = self.catalog_error.lock().await;
         if let Some((at, error)) = cached_error.as_ref()
             && at.elapsed() < RETRY_INTERVAL
@@ -92,6 +104,7 @@ impl AccountPool {
                 name: "default".into(),
                 agy_bin: args.agy_bin.clone(),
                 runtime_dir: args.runtime_dir.clone(),
+                disabled_reason: None,
             }],
         };
         let mut names = HashSet::new();
@@ -126,6 +139,7 @@ impl AccountPool {
                     quota: QuotaStore::new(account.agy_bin),
                     catalog_error: tokio::sync::Mutex::new(None),
                     cooldowns: Mutex::new(HashMap::new()),
+                    disabled_reason: Mutex::new(account.disabled_reason),
                 })
             })
             .collect();
@@ -183,7 +197,13 @@ impl AccountPool {
         let mut tasks = tokio::task::JoinSet::new();
         for (index, account) in self.accounts.iter().enumerate() {
             let account = Arc::clone(account);
-            tasks.spawn(async move { (index, account.quota.get(refresh).await) });
+            tasks.spawn(async move {
+                let result = match account.disabled_error() {
+                    Some(error) => Err(error),
+                    None => account.quota.get(refresh).await,
+                };
+                (index, result)
+            });
         }
         let mut results = Vec::new();
         while let Some(result) = tasks.join_next().await {
@@ -322,13 +342,37 @@ impl AccountPool {
                 .start_prompt_stream(model.to_string(), system.clone(), blocks.clone())
                 .await;
             let mut emitted = false;
+            // The CLI can report provider suspension as ordinary assistant text.
+            let mut first_text = Some(String::new());
             let error = match attempt {
                 Err(error) => error,
                 Ok(mut stream) => loop {
                     match stream.recv().await {
                         Some(AcpStreamEvent::Error(error)) => break error,
-                        Some(event) => {
+                        Some(mut event) => {
+                            if let AcpStreamEvent::TextDelta(text) = &event
+                                && let Some(pending) = first_text.as_mut()
+                            {
+                                pending.push_str(text);
+                                let candidate = pending
+                                    .trim_start_matches([' ', '\n', '\r', '\t', '⚠', '\u{fe0f}']);
+                                let denial = "This service has been disabled in this account";
+                                if candidate.starts_with(denial) {
+                                    break ApiError::account_disabled(pending.trim().to_string());
+                                }
+                                if denial.starts_with(candidate) && pending.len() < 256 {
+                                    continue;
+                                }
+                                event = AcpStreamEvent::TextDelta(first_text.take().unwrap());
+                            }
                             let complete = matches!(event, AcpStreamEvent::Completed { .. });
+                            if complete
+                                && let Some(pending) = first_text.take()
+                                && !pending.is_empty()
+                                && tx.send(AcpStreamEvent::TextDelta(pending)).await.is_err()
+                            {
+                                return Ok(());
+                            }
                             emitted |= matches!(&event, AcpStreamEvent::TextDelta(text) | AcpStreamEvent::ThoughtDelta(text) if !text.is_empty());
                             self.last_accounts
                                 .lock()
@@ -346,6 +390,11 @@ impl AccountPool {
                     }
                 },
             };
+            if error.code == Some("antigravity_account_disabled") {
+                *account.disabled_reason.lock().unwrap() = Some(error.message.clone());
+                warn!(account = %account.name, "Antigravity account disabled by provider");
+                return Err(error);
+            }
             if error.status == StatusCode::TOO_MANY_REQUESTS
                 && error.code != Some("proxy_concurrency_limit")
             {
@@ -386,7 +435,10 @@ fn quota_available(quota: &QuotaSnapshot, partner: bool) -> Option<bool> {
         .iter()
         .filter(|bucket| matches!(bucket.window.as_str(), "5h" | "weekly"))
         .collect();
-    if windows.is_empty() {
+    if !["5h", "weekly"]
+        .iter()
+        .all(|window| windows.iter().any(|bucket| bucket.window == *window))
+    {
         return None;
     }
     Some(
