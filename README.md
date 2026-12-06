@@ -159,6 +159,45 @@ sudo systemctl enable --now agyproxy
 
 ---
 
+## Multiple accounts and automatic failover
+
+Use `--accounts-file /path/to/accounts.json` or `AGYPROXY_ACCOUNTS_FILE` to load
+an ordered JSON array of accounts:
+
+```json
+[
+  {"name": "primary", "agy_bin": "/usr/local/bin/agy-primary", "runtime_dir": "/var/lib/agyproxy/primary/workspace"},
+  {"name": "secondary", "agy_bin": "/usr/local/bin/agy-secondary", "runtime_dir": "/var/lib/agyproxy/secondary/workspace"}
+]
+```
+
+Each executable must invoke the official `agy` CLI with its own credentials.
+On headless Linux, give each account a separate `HOME` **and private D-Bus/keyring
+session**. A different workspace alone does not isolate Google sign-ins. Pass all
+arguments through unchanged so ACP, `/usage`, and `/credits` use the same account.
+The file contains executable paths and labels, never OAuth tokens. Restart the
+proxy after changing the account list or signing in a previously offline account.
+The NixOS deployment in `qwerzl/nixconfig` provisions these sessions and provides
+`agyproxy-login primary` and `agyproxy-login secondary`.
+
+Requests keep the exact requested model and try accounts in configured order.
+With multiple accounts, an account is skipped when either reported 5-hour or
+weekly quota for the model's pool is exhausted, quota cannot be checked, or the
+account does not offer the model. Gemini and Claude/GPT pools route independently.
+Quota is cached for 60 seconds and checked again after resets. An upstream quota
+error also moves to the next account if no text or reasoning has been returned and local agent tools are disabled;
+a partially emitted response is never replayed. A 60-second pool cooldown avoids
+repeatedly retrying a quota error while Google's usage report catches up.
+If all accounts are exhausted, clients receive a rate-limit error.
+
+The dashboard and `/v1/usage` show each account's windows, errors, and last-used
+models. Original top-level usage fields continue to describe the primary account.
+Use only accounts you control and are authorized to use; Google's subscription
+terms still apply to proxying and account rotation.
+
+Development tests require Python 3 for the local fake CLI/ACP fixture. They do
+not call Google or consume subscription quota.
+
 ## Configuration Reference
 
 All flags have matching environment variables:

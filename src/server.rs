@@ -15,7 +15,8 @@ use futures_core::Stream;
 use serde_json::json;
 use tokio::sync::mpsc;
 
-use crate::acp::{AcpPool, AcpStreamEvent, AcpUsage};
+use crate::accounts::{AccountPool, UsageSnapshot};
+use crate::acp::{AcpStreamEvent, AcpUsage};
 use crate::config::ServeArgs;
 use crate::error::ApiError;
 use crate::openai::{
@@ -24,7 +25,6 @@ use crate::openai::{
     ModelListResponse, ModelObject, ResponsesInput, ResponsesOutputContent, ResponsesOutputItem,
     ResponsesRequest, ResponsesUsage,
 };
-use crate::quota::{QuotaSnapshot, QuotaStore};
 use crate::telemetry::TelemetryStore;
 use crate::translate::{
     StreamParsedItem, ToolStreamParser, apply_stop_sequences, convert_usage, generate_id,
@@ -38,8 +38,7 @@ pub const SESSION_COOKIE_NAME: &str = "agyproxy_key";
 
 #[derive(Clone)]
 pub struct AppState {
-    pub pool: Arc<AcpPool>,
-    pub quota: Arc<QuotaStore>,
+    pub accounts: Arc<AccountPool>,
     pub telemetry: Arc<TelemetryStore>,
     pub api_keys: Arc<Vec<String>>,
     pub default_model: Option<String>,
@@ -225,7 +224,7 @@ async fn root_handler(State(state): State<AppState>, headers: HeaderMap) -> Resp
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let snap = state.telemetry.snapshot();
-    match state.pool.catalog_snapshot().await {
+    match state.accounts.catalog_snapshot().await {
         Ok(cat) => (
             StatusCode::OK,
             Json(json!({
@@ -236,7 +235,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
                 "subscription_tier": cat.subscription_tier,
                 "default_model": state.default_model.as_deref().unwrap_or(&cat.default_model_id),
                 "available_models": cat.available_models.len(),
-                "active_requests": state.pool.active_requests(),
+                "active_requests": state.accounts.active_requests(),
                 "total_requests": snap.total_requests,
                 "uptime_secs": snap.uptime_secs,
                 "auth_protected": !state.api_keys.is_empty(),
@@ -273,17 +272,17 @@ fn build_model_object(id: &str, name: Option<&str>) -> ModelObject {
 async fn get_usage(
     State(state): State<AppState>,
     Query(q): Query<ui::OverviewQuery>,
-) -> Result<Json<QuotaSnapshot>, ApiError> {
+) -> Result<Json<UsageSnapshot>, ApiError> {
     let force = q
         .refresh
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let snap = state.quota.get(force).await?;
+    let snap = state.accounts.usage(force).await?;
     Ok(Json(snap))
 }
 
 async fn list_models(State(state): State<AppState>) -> Result<Json<ModelListResponse>, ApiError> {
-    let cat = state.pool.catalog_snapshot().await?;
+    let cat = state.accounts.catalog_snapshot().await?;
     let mut data = Vec::with_capacity(cat.available_models.len() + cat.base_families.len());
 
     for m in &cat.available_models {
@@ -303,7 +302,7 @@ async fn get_model(
     State(state): State<AppState>,
     Path(model_id): Path<String>,
 ) -> Result<Json<ModelObject>, ApiError> {
-    let cat = state.pool.catalog_snapshot().await?;
+    let cat = state.accounts.catalog_snapshot().await?;
     if let Some(m) = cat
         .available_models
         .iter()
@@ -334,7 +333,7 @@ async fn chat_completions(
     let started_at = Instant::now();
     let requested_model = req.model.clone();
 
-    let catalog = state.pool.catalog_snapshot().await?;
+    let catalog = state.accounts.catalog_snapshot().await?;
     let resolved_model = resolve_model(
         &req.model,
         req.reasoning_effort.as_deref(),
@@ -360,7 +359,7 @@ async fn chat_completions(
     state.telemetry.record_start(req.stream);
 
     let mut acp_rx = match state
-        .pool
+        .accounts
         .start_prompt_stream(
             resolved_model.clone(),
             prepared.system_prompt,
@@ -882,7 +881,7 @@ async fn responses_endpoint(
     let started_at = Instant::now();
     let requested_model = req.model.clone();
 
-    let catalog = state.pool.catalog_snapshot().await?;
+    let catalog = state.accounts.catalog_snapshot().await?;
     let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let resolved_model = resolve_model(
         &req.model,
@@ -931,7 +930,7 @@ async fn responses_endpoint(
     state.telemetry.record_start(req.stream);
 
     let mut acp_rx = match state
-        .pool
+        .accounts
         .start_prompt_stream(
             resolved_model.clone(),
             prepared.system_prompt,

@@ -6,8 +6,9 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use dioxus::prelude::*;
 
+use crate::accounts::UsageSnapshot;
 use crate::acp::CatalogSnapshot;
-use crate::quota::{QuotaBucket, QuotaGroup, QuotaSnapshot};
+use crate::quota::{QuotaBucket, QuotaGroup};
 use crate::server::{AppState, SESSION_COOKIE_NAME, is_request_authorized};
 use crate::telemetry::{
     RequestLogEntry, TelemetrySnapshot, format_compact_int, format_uptime, format_utc_hms,
@@ -134,8 +135,8 @@ pub async fn ui_overview(
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     let (catalog_res, quota_res) = tokio::join!(
-        state.pool.catalog_snapshot(),
-        state.quota.get(force_refresh)
+        state.accounts.catalog_snapshot(),
+        state.accounts.usage(force_refresh)
     );
 
     let (catalog, catalog_err) = match catalog_res {
@@ -157,7 +158,7 @@ pub async fn ui_overview(
             quota,
             quota_err,
             telemetry,
-            active_requests: state.pool.active_requests(),
+            active_requests: state.accounts.active_requests(),
             auth_protected: !state.api_keys.is_empty(),
         },
     )
@@ -177,7 +178,7 @@ pub async fn ui_dashboard_partial(
         .as_deref()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    let (quota, quota_err) = match state.quota.get(force_refresh).await {
+    let (quota, quota_err) = match state.accounts.usage(force_refresh).await {
         Ok(qs) => (Some(qs), None),
         Err(e) => (None, Some(e.message)),
     };
@@ -188,7 +189,7 @@ pub async fn ui_dashboard_partial(
             quota,
             quota_err,
             telemetry: state.telemetry.snapshot(),
-            active_requests: state.pool.active_requests(),
+            active_requests: state.accounts.active_requests(),
         },
     ))
     .into_response()
@@ -210,7 +211,7 @@ pub async fn ui_models(
     if !is_request_authorized(&state, &headers) {
         return Redirect::to("/ui/login").into_response();
     }
-    let (catalog, catalog_err) = match state.pool.catalog_snapshot().await {
+    let (catalog, catalog_err) = match state.accounts.catalog_snapshot().await {
         Ok(c) => (Some(c), None),
         Err(e) => (None, Some(e.message)),
     };
@@ -418,7 +419,7 @@ fn LoginPage(props: LoginPageProps) -> Element {
 struct UsageDashboardPageProps {
     catalog: Option<CatalogSnapshot>,
     catalog_err: Option<String>,
-    quota: Option<QuotaSnapshot>,
+    quota: Option<UsageSnapshot>,
     quota_err: Option<String>,
     telemetry: TelemetrySnapshot,
     active_requests: usize,
@@ -485,7 +486,7 @@ fn UsageDashboardPage(props: UsageDashboardPageProps) -> Element {
 
 #[derive(Clone, PartialEq, Props)]
 pub struct UsageContentFragmentProps {
-    pub quota: Option<QuotaSnapshot>,
+    pub quota: Option<UsageSnapshot>,
     pub quota_err: Option<String>,
     pub telemetry: TelemetrySnapshot,
     pub active_requests: usize,
@@ -507,15 +508,28 @@ pub fn UsageContentFragment(props: UsageContentFragmentProps) -> Element {
 
             // 1. Hero Subscription Quota Cards (5-Hour Limit & Weekly Limit per Model Group)
             if let Some(q) = props.quota {
-                div { class: "quota-groups-grid",
-                    for group in q.groups.iter() {
-                        QuotaGroupCard { group: group.clone() }
-                    }
-                }
-                div { class: "quota-footnote muted small-text",
-                    span { "Last synced {format_utc_hms(q.fetched_at)}" }
-                    if let Some(credits) = q.remaining_credits {
-                        span { " · AI Credits balance: " strong { "{credits}" } }
+                for account in q.accounts.iter() {
+                    section { class: "stack-lg",
+                        h2 { "{account.name}" }
+                        if let Some(error) = account.error.as_deref() {
+                            div { class: "alert error", "{error}" }
+                        }
+                        if !account.last_models.is_empty() {
+                            p { class: "muted small-text", "Last used for: " {account.last_models.join(", ")} }
+                        }
+                        if let Some(quota) = account.quota.as_ref() {
+                            div { class: "quota-groups-grid",
+                                for group in quota.groups.iter() {
+                                    QuotaGroupCard { group: group.clone() }
+                                }
+                            }
+                            div { class: "quota-footnote muted small-text",
+                                span { "Last synced {format_utc_hms(quota.fetched_at)}" }
+                                if let Some(credits) = quota.remaining_credits {
+                                    span { " · AI Credits balance: " strong { "{credits}" } }
+                                }
+                            }
+                        }
                     }
                 }
             }

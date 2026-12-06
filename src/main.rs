@@ -1,3 +1,4 @@
+mod accounts;
 mod acp;
 mod config;
 mod error;
@@ -18,6 +19,7 @@ use tokio::process::Command as ProcessCommand;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::accounts::AccountPool;
 use crate::acp::AcpPool;
 use crate::config::{AgyArgs, Cli, Command, LoginArgs, ServeArgs};
 use crate::quota::QuotaStore;
@@ -72,16 +74,9 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
         );
     }
 
-    let pool = AcpPool::new(
-        args.agy_bin.clone(),
-        args.runtime_dir.clone(),
-        args.workers,
-        args.max_concurrent,
-        args.request_timeout(),
-        args.enable_agent_tools,
-    );
+    let accounts = AccountPool::load(&args).await?;
 
-    match pool.warmup().await {
+    match accounts.catalog_snapshot().await {
         Ok(cat) => {
             info!(
                 agy_version = %cat.agy_version,
@@ -99,8 +94,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     }
 
     let state = AppState {
-        pool,
-        quota: Arc::new(QuotaStore::new(args.agy_bin.clone())),
+        accounts,
         telemetry: Arc::new(TelemetryStore::new()),
         api_keys: Arc::new(api_keys),
         default_model: args.default_model.clone(),

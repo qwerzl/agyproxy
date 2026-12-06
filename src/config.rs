@@ -52,6 +52,10 @@ pub struct LoginArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct ServeArgs {
+    /// JSON file listing ordered account names, CLI executables and optional runtime directories
+    #[arg(long, env = "AGYPROXY_ACCOUNTS_FILE")]
+    pub accounts_file: Option<PathBuf>,
+
     /// Address and port to bind the HTTP server to (use 0.0.0.0:8080 on a server)
     #[arg(short, long, env = "AGYPROXY_BIND", default_value = "127.0.0.1:8080")]
     pub bind: SocketAddr,

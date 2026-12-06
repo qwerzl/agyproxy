@@ -93,14 +93,20 @@ struct RpcError {
 impl RpcError {
     fn into_api_error(self) -> ApiError {
         let lower = self.message.to_ascii_lowercase();
-        if self.code == -32000
+        if lower.contains("quota")
+            || lower.contains("rate limit")
+            || lower.contains("rate_limit")
+            || lower.contains("resource_exhausted")
+            || lower.contains("resource exhausted")
+            || lower.contains("429")
+        {
+            ApiError::overloaded(self.message)
+        } else if self.code == -32000
             || lower.contains("authentication required")
             || lower.contains("not logged in")
             || lower.contains("secret keyring")
         {
             ApiError::upstream_auth_required(self.message)
-        } else if lower.contains("quota") || lower.contains("rate limit") || lower.contains("429") {
-            ApiError::overloaded(self.message)
         } else if lower.contains("model") && lower.contains("not") {
             ApiError::bad_request(self.message)
         } else {
@@ -176,7 +182,7 @@ impl AcpWorker {
         });
 
         // Writer task
-        let writer_worker = Arc::clone(&worker);
+        let writer_worker = Arc::downgrade(&worker);
         tokio::spawn(async move {
             let mut stdin = stdin;
             while let Some(mut line) = writer_rx.recv().await {
@@ -185,12 +191,16 @@ impl AcpWorker {
                 }
                 if let Err(e) = stdin.write_all(line.as_bytes()).await {
                     debug!("agy acp stdin write closed: {e}");
-                    writer_worker.mark_dead("agy acp stdin closed");
+                    if let Some(worker) = writer_worker.upgrade() {
+                        worker.mark_dead("agy acp stdin closed");
+                    }
                     break;
                 }
                 if let Err(e) = stdin.flush().await {
                     debug!("agy acp stdin flush failed: {e}");
-                    writer_worker.mark_dead("agy acp stdin flush failed");
+                    if let Some(worker) = writer_worker.upgrade() {
+                        worker.mark_dead("agy acp stdin flush failed");
+                    }
                     break;
                 }
             }
@@ -249,8 +259,13 @@ impl AcpWorker {
             }
         });
 
-        let snapshot = worker.handshake_and_discover().await?;
-        Ok((worker, snapshot))
+        match worker.handshake_and_discover().await {
+            Ok(snapshot) => Ok((worker, snapshot)),
+            Err(error) => {
+                let _ = worker._child.lock().await.kill().await;
+                Err(error)
+            }
+        }
     }
 
     pub fn is_alive(&self) -> bool {
@@ -682,9 +697,11 @@ impl AcpPool {
         let permit = Arc::clone(&self.concurrency)
             .try_acquire_owned()
             .map_err(|_| {
-                ApiError::overloaded(
+                let mut error = ApiError::overloaded(
                     "Maximum concurrent requests reached on agyproxy; retry shortly.",
-                )
+                );
+                error.code = Some("proxy_concurrency_limit");
+                error
             })?;
 
         let worker = self.acquire_worker().await?;

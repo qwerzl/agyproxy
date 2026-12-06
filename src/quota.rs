@@ -122,6 +122,10 @@ impl QuotaStore {
         }
     }
 
+    pub async fn invalidate(&self) {
+        *self.cache.write().await = None;
+    }
+
     pub async fn get(&self, force_refresh: bool) -> Result<QuotaSnapshot, ApiError> {
         if !force_refresh
             && let Some(cached) = self.cache.read().await.as_ref()
