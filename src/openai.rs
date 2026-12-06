@@ -283,6 +283,12 @@ pub struct ResponsesRequest {
     pub reasoning: Option<ResponsesReasoning>,
     #[serde(default)]
     pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    #[serde(default)]
+    pub previous_response_id: Option<String>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -300,49 +306,24 @@ pub enum ResponsesInput {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResponsesInputItem {
+    #[serde(rename = "type", default)]
+    pub item_type: Option<String>,
     #[serde(default = "default_user_role")]
     pub role: String,
     #[serde(default)]
     pub content: Option<MessageContent>,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub arguments: Option<String>,
+    #[serde(default)]
+    pub output: Option<Value>,
+    #[serde(default)]
+    pub summary: Vec<Value>,
 }
 
 fn default_user_role() -> String {
     "user".to_string()
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ResponsesObject {
-    pub id: String,
-    pub object: &'static str,
-    pub created_at: u64,
-    pub status: &'static str,
-    pub model: String,
-    pub output: Vec<ResponsesOutputItem>,
-    pub output_text: String,
-    pub usage: ResponsesUsage,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ResponsesOutputItem {
-    pub id: String,
-    #[serde(rename = "type")]
-    pub item_type: &'static str,
-    pub status: &'static str,
-    pub role: &'static str,
-    pub content: Vec<ResponsesOutputContent>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ResponsesOutputContent {
-    #[serde(rename = "type")]
-    pub content_type: &'static str,
-    pub text: String,
-    pub annotations: Vec<Value>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ResponsesUsage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub total_tokens: u64,
 }

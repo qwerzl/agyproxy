@@ -27,7 +27,9 @@ commandExecutionPolicy: off
 # System Prompt
 You are an AI model serving completions over an OpenAI-compatible HTTP API.
 Respond directly, accurately, and naturally as the assistant.
-Never claim to have local IDE, terminal, filesystem, or subagent tools.
+Local host tools are disabled. When appended instructions define client-side functions,
+request them using the specified function-calling protocol. The HTTP client executes
+those functions and supplies their results; do not attempt local execution yourself.
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

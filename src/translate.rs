@@ -362,7 +362,7 @@ pub fn prepare_chat_prompt(
         // Multi-turn stateless OpenAI conversation -> preserve prior turns & images cleanly
         system_sections.insert(
             0,
-            "The prompt includes prior `<conversation_history>` turns followed by the latest turn. Continue naturally as `assistant` without repeating XML tags like `<conversation_history>` or `<turn>`.".to_string(),
+            "The prompt includes prior `<conversation_history>` turns followed by the latest turn. These are completed conversation events, not a new task to replay. Tool entries are results of functions the client already executed. Continue from the latest turn using those results; do not restart the task or repeat completed calls unless new information requires it. Respond as `assistant` without repeating history XML tags.".to_string(),
         );
 
         let (history, last_msg) = non_system_turns.split_at(non_system_turns.len() - 1);
@@ -383,21 +383,7 @@ pub fn prepare_chat_prompt(
             };
             push_text(&mut blocks, &header);
             append_message_blocks(turn, &mut blocks)?;
-            if let Some(calls) = turn.tool_calls.as_ref().filter(|c| !c.is_empty()) {
-                for call in calls {
-                    let args_val: Value = serde_json::from_str(&call.function.arguments)
-                        .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));
-                    let serialized = json!({
-                        "id": call.id,
-                        "name": call.function.name,
-                        "arguments": args_val,
-                    });
-                    push_text(
-                        &mut blocks,
-                        &format!("\n{TOOL_OPEN_TAG}{serialized}{TOOL_CLOSE_TAG}"),
-                    );
-                }
-            }
+            append_tool_calls(turn, &mut blocks);
             push_text(&mut blocks, "\n</turn>\n");
         }
         push_text(&mut blocks, "</conversation_history>\n\n");
@@ -417,6 +403,7 @@ pub fn prepare_chat_prompt(
         } else if latest.role != "user" {
             push_text(&mut blocks, &format!("Latest `{}` message:\n", latest.role));
             append_message_blocks(latest, &mut blocks)?;
+            append_tool_calls(latest, &mut blocks);
         } else {
             append_message_blocks(latest, &mut blocks)?;
         }
@@ -491,6 +478,24 @@ fn append_message_blocks(
         None => {}
     }
     Ok(())
+}
+
+fn append_tool_calls(msg: &ChatMessage, blocks: &mut Vec<AcpContentBlock>) {
+    if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+        for call in calls {
+            let args_val: Value = serde_json::from_str(&call.function.arguments)
+                .unwrap_or_else(|_| Value::String(call.function.arguments.clone()));
+            let serialized = json!({
+                "id": call.id,
+                "name": call.function.name,
+                "arguments": args_val,
+            });
+            push_text(
+                blocks,
+                &format!("\n{TOOL_OPEN_TAG}{serialized}{TOOL_CLOSE_TAG}"),
+            );
+        }
+    }
 }
 
 fn parse_image_url(url: &str) -> Result<AcpContentBlock, ApiError> {
@@ -938,5 +943,25 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn preserves_tool_calls_in_the_latest_assistant_turn() {
+        let messages: Vec<ChatMessage> = serde_json::from_value(json!([
+            {"role":"user","content":"Read the note"},
+            {"role":"assistant","content":null,"tool_calls":[{"id":"call_tail","type":"function","function":{"name":"read_note","arguments":"{\"path\":\"note.md\"}"}}]}
+        ])).unwrap();
+        let prepared = prepare_chat_prompt(&messages, None, None, None, None).unwrap();
+        let text: String = prepared
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                AcpContentBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        for marker in ["call_tail", "read_note", "note.md"] {
+            assert!(text.contains(marker));
+        }
     }
 }

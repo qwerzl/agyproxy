@@ -1,10 +1,12 @@
 mod accounts;
 mod acp;
 mod config;
+mod diagnostics;
 mod error;
 mod keys;
 mod openai;
 mod quota;
+mod responses;
 mod server;
 mod telemetry;
 mod translate;

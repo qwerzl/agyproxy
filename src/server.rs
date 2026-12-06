@@ -18,13 +18,12 @@ use tokio::sync::mpsc;
 use crate::accounts::{AccountPool, UsageSnapshot};
 use crate::acp::{AcpStreamEvent, AcpUsage};
 use crate::config::ServeArgs;
+use crate::diagnostics::ConversationSummary;
 use crate::error::ApiError;
 use crate::keys::KeyStore;
 use crate::openai::{
     AssistantResponseMessage, ChatChoice, ChatChunkChoice, ChatCompletionChunk,
-    ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ChatMessage, MessageContent,
-    ModelListResponse, ModelObject, ResponsesInput, ResponsesOutputContent, ResponsesOutputItem,
-    ResponsesRequest, ResponsesUsage,
+    ChatCompletionRequest, ChatCompletionResponse, ChatDelta, ModelListResponse, ModelObject,
 };
 use crate::telemetry::TelemetryStore;
 use crate::translate::{
@@ -76,8 +75,8 @@ pub fn build_router(state: AppState, args: &ServeArgs) -> Router {
         .route("/models/{model}", get(get_model))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/chat/completions", post(chat_completions))
-        .route("/v1/responses", post(responses_endpoint))
-        .route("/responses", post(responses_endpoint))
+        .route("/v1/responses", post(crate::responses::endpoint))
+        .route("/responses", post(crate::responses::endpoint))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth_middleware,
@@ -362,6 +361,14 @@ async fn chat_completions(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
+    chat_completion(state, req, "/v1/chat/completions").await
+}
+
+pub(crate) async fn chat_completion(
+    state: AppState,
+    req: ChatCompletionRequest,
+    endpoint: &'static str,
+) -> Result<Response, ApiError> {
     let started_at = Instant::now();
     let requested_model = req.model.clone();
 
@@ -385,7 +392,22 @@ async fn chat_completions(
 
     let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
-    let completion_id = generate_id("chatcmpl");
+    let completion_id = generate_id(if endpoint == "/v1/responses" {
+        "resp"
+    } else {
+        "chatcmpl"
+    });
+    tracing::info!(
+        request_id = %completion_id,
+        endpoint,
+        requested_model = %req.model,
+        resolved_model = %resolved_model,
+        has_reasoning_effort = req.reasoning_effort.is_some(),
+        tool_definitions = req.tools.as_ref().map_or(0, Vec::len),
+        tools_enabled = prepared.tools_enabled,
+        history = %serde_json::to_string(&ConversationSummary::new(&req.messages, &prepared)).unwrap_or_default(),
+        "Prepared conversation for ACP"
+    );
     let created = unix_timestamp();
 
     state.telemetry.record_start(req.stream);
@@ -403,7 +425,7 @@ async fn chat_completions(
         Err(err) => {
             state.telemetry.record_finish(
                 completion_id,
-                "/v1/chat/completions",
+                endpoint,
                 requested_model,
                 resolved_model,
                 req.stream,
@@ -434,7 +456,7 @@ async fn chat_completions(
                 AcpStreamEvent::Error(err) => {
                     state.telemetry.record_finish(
                         completion_id,
-                        "/v1/chat/completions",
+                        endpoint,
                         requested_model,
                         resolved_model,
                         false,
@@ -450,7 +472,7 @@ async fn chat_completions(
 
         state.telemetry.record_finish(
             completion_id.clone(),
-            "/v1/chat/completions",
+            endpoint,
             requested_model,
             resolved_model.clone(),
             false,
@@ -539,7 +561,7 @@ async fn chat_completions(
         if send_sse_json(&sse_tx, &role_chunk).await.is_err() {
             telemetry.record_finish(
                 completion_id,
-                "/v1/chat/completions",
+                endpoint,
                 requested_model,
                 resolved_model,
                 true,
@@ -562,7 +584,7 @@ async fn chat_completions(
                 _ = sse_tx.closed() => {
                     telemetry.record_finish(
                         completion_id,
-                        "/v1/chat/completions",
+                        endpoint,
                         requested_model,
                         resolved_model,
                         true,
@@ -600,7 +622,7 @@ async fn chat_completions(
                                 if send_sse_json(&sse_tx, &chunk).await.is_err() {
                                     telemetry.record_finish(
                                         completion_id,
-                                        "/v1/chat/completions",
+                                        endpoint,
                                         requested_model,
                                         resolved_model,
                                         true,
@@ -662,7 +684,7 @@ async fn chat_completions(
                                     {
                                         telemetry.record_finish(
                                             completion_id,
-                                            "/v1/chat/completions",
+                                            endpoint,
                                             requested_model,
                                             resolved_model,
                                             true,
@@ -694,7 +716,7 @@ async fn chat_completions(
                                 if send_sse_json(&sse_tx, &chunk).await.is_err() {
                                     telemetry.record_finish(
                                         completion_id,
-                                        "/v1/chat/completions",
+                                        endpoint,
                                         requested_model,
                                         resolved_model,
                                         true,
@@ -715,7 +737,7 @@ async fn chat_completions(
                         AcpStreamEvent::Error(err) => {
                             telemetry.record_finish(
                                 completion_id,
-                                "/v1/chat/completions",
+                                endpoint,
                                 requested_model,
                                 resolved_model,
                                 true,
@@ -794,7 +816,7 @@ async fn chat_completions(
 
         telemetry.record_finish(
             completion_id.clone(),
-            "/v1/chat/completions",
+            endpoint,
             requested_model,
             resolved_model.clone(),
             true,
@@ -902,350 +924,7 @@ async fn send_sse_json<T: serde::Serialize>(
         .map_err(|_| ())
 }
 
-// ============================================================================
-// OpenAI Responses API Endpoint (`/v1/responses`)
-// ============================================================================
-
-async fn responses_endpoint(
-    State(state): State<AppState>,
-    Json(req): Json<ResponsesRequest>,
-) -> Result<Response, ApiError> {
-    let started_at = Instant::now();
-    let requested_model = req.model.clone();
-
-    let catalog = state.accounts.catalog_snapshot().await?;
-    let effort = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
-    let resolved_model = resolve_model(
-        &req.model,
-        effort,
-        &catalog,
-        state.default_model.as_deref(),
-        state.strict_models,
-    )?;
-
-    let mut messages = Vec::new();
-    if let Some(instr) = req.instructions.filter(|s| !s.trim().is_empty()) {
-        messages.push(ChatMessage {
-            role: "system".to_string(),
-            content: Some(MessageContent::Text(instr)),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-        });
-    }
-    match req.input {
-        ResponsesInput::Text(t) => messages.push(ChatMessage {
-            role: "user".to_string(),
-            content: Some(MessageContent::Text(t)),
-            name: None,
-            tool_calls: None,
-            tool_call_id: None,
-        }),
-        ResponsesInput::Items(items) => {
-            for item in items {
-                messages.push(ChatMessage {
-                    role: item.role,
-                    content: item.content,
-                    name: None,
-                    tool_calls: None,
-                    tool_call_id: None,
-                });
-            }
-        }
-    }
-
-    let prepared = prepare_chat_prompt(&messages, None, None, None, req.max_output_tokens)?;
-    let resp_id = generate_id("resp");
-    let msg_id = generate_id("msg");
-    let created_at = unix_timestamp();
-
-    state.telemetry.record_start(req.stream);
-
-    let mut acp_rx = match state
-        .accounts
-        .start_prompt_stream(
-            resolved_model.clone(),
-            prepared.system_prompt,
-            prepared.blocks,
-        )
-        .await
-    {
-        Ok(rx) => rx,
-        Err(err) => {
-            state.telemetry.record_finish(
-                resp_id,
-                "/v1/responses",
-                requested_model,
-                resolved_model,
-                req.stream,
-                "error",
-                started_at,
-                &AcpUsage::default(),
-                Some(err.message.clone()),
-            );
-            return Err(err);
-        }
-    };
-
-    if !req.stream {
-        let mut full_text = String::new();
-        let mut final_usage = AcpUsage::default();
-        while let Some(ev) = acp_rx.recv().await {
-            match ev {
-                AcpStreamEvent::TextDelta(t) => full_text.push_str(&t),
-                AcpStreamEvent::ThoughtDelta(_) => {}
-                AcpStreamEvent::Completed { usage, .. } => {
-                    final_usage = usage;
-                    break;
-                }
-                AcpStreamEvent::Error(err) => {
-                    state.telemetry.record_finish(
-                        resp_id,
-                        "/v1/responses",
-                        requested_model,
-                        resolved_model,
-                        false,
-                        "error",
-                        started_at,
-                        &final_usage,
-                        Some(err.message.clone()),
-                    );
-                    return Err(err);
-                }
-            }
-        }
-
-        state.telemetry.record_finish(
-            resp_id.clone(),
-            "/v1/responses",
-            requested_model,
-            resolved_model.clone(),
-            false,
-            "ok",
-            started_at,
-            &final_usage,
-            None,
-        );
-
-        let body = build_responses_object(
-            resp_id,
-            msg_id,
-            created_at,
-            resolved_model,
-            full_text,
-            &final_usage,
-        );
-        return Ok(Json(body).into_response());
-    }
-
-    let telemetry = Arc::clone(&state.telemetry);
-    let (sse_tx, sse_rx) = mpsc::channel::<Event>(64);
-    tokio::spawn(async move {
-        let mut full_text = String::new();
-        let mut final_usage = AcpUsage::default();
-
-        let created_ev = json!({
-            "type": "response.created",
-            "response": {
-                "id": resp_id,
-                "object": "response",
-                "created_at": created_at,
-                "status": "in_progress",
-                "model": resolved_model,
-                "output": [],
-            }
-        });
-        if sse_tx
-            .send(
-                Event::default()
-                    .event("response.created")
-                    .data(created_ev.to_string()),
-            )
-            .await
-            .is_err()
-        {
-            telemetry.record_finish(
-                resp_id,
-                "/v1/responses",
-                requested_model,
-                resolved_model,
-                true,
-                "cancelled",
-                started_at,
-                &final_usage,
-                None,
-            );
-            return;
-        }
-
-        loop {
-            tokio::select! {
-                biased;
-                _ = sse_tx.closed() => {
-                    telemetry.record_finish(
-                        resp_id,
-                        "/v1/responses",
-                        requested_model,
-                        resolved_model,
-                        true,
-                        "cancelled",
-                        started_at,
-                        &final_usage,
-                        None,
-                    );
-                    return;
-                }
-                maybe_ev = acp_rx.recv() => {
-                    let Some(ev) = maybe_ev else { break; };
-                    match ev {
-                        AcpStreamEvent::TextDelta(delta) => {
-                            full_text.push_str(&delta);
-                            let ev_json = json!({
-                                "type": "response.output_text.delta",
-                                "item_id": msg_id,
-                                "output_index": 0,
-                                "content_index": 0,
-                                "delta": delta,
-                            });
-                            if sse_tx
-                                .send(
-                                    Event::default()
-                                        .event("response.output_text.delta")
-                                        .data(ev_json.to_string()),
-                                )
-                                .await
-                                .is_err()
-                            {
-                                telemetry.record_finish(
-                                    resp_id,
-                                    "/v1/responses",
-                                    requested_model,
-                                    resolved_model,
-                                    true,
-                                    "cancelled",
-                                    started_at,
-                                    &final_usage,
-                                    None,
-                                );
-                                return;
-                            }
-                        }
-                        AcpStreamEvent::ThoughtDelta(_) => {}
-                        AcpStreamEvent::Completed { usage, .. } => {
-                            final_usage = usage;
-                            break;
-                        }
-                        AcpStreamEvent::Error(err) => {
-                            telemetry.record_finish(
-                                resp_id,
-                                "/v1/responses",
-                                requested_model,
-                                resolved_model,
-                                true,
-                                "error",
-                                started_at,
-                                &final_usage,
-                                Some(err.message.clone()),
-                            );
-                            let failed = json!({
-                                "type": "error",
-                                "error": {
-                                    "message": err.message,
-                                    "type": err.error_type,
-                                }
-                            });
-                            let _ = sse_tx
-                                .send(Event::default().event("error").data(failed.to_string()))
-                                .await;
-                            return;
-                        }
-                    }
-                }
-            }
-        }
-
-        telemetry.record_finish(
-            resp_id.clone(),
-            "/v1/responses",
-            requested_model,
-            resolved_model.clone(),
-            true,
-            "ok",
-            started_at,
-            &final_usage,
-            None,
-        );
-
-        let completed_obj = build_responses_object(
-            resp_id,
-            msg_id,
-            created_at,
-            resolved_model,
-            full_text,
-            &final_usage,
-        );
-        let done_ev = json!({
-            "type": "response.completed",
-            "response": completed_obj,
-        });
-        let _ = sse_tx
-            .send(
-                Event::default()
-                    .event("response.completed")
-                    .data(done_ev.to_string()),
-            )
-            .await;
-    });
-
-    Ok(Sse::new(MpscEventStream(sse_rx))
-        .keep_alive(
-            KeepAlive::new()
-                .interval(Duration::from_secs(15))
-                .text("keep-alive"),
-        )
-        .into_response())
-}
-
-fn build_responses_object(
-    resp_id: String,
-    msg_id: String,
-    created_at: u64,
-    model: String,
-    text: String,
-    usage: &AcpUsage,
-) -> crate::openai::ResponsesObject {
-    let total = if usage.total_tokens > 0 {
-        usage.total_tokens
-    } else {
-        usage.input_tokens + usage.output_tokens
-    };
-    crate::openai::ResponsesObject {
-        id: resp_id,
-        object: "response",
-        created_at,
-        status: "completed",
-        model,
-        output: vec![ResponsesOutputItem {
-            id: msg_id,
-            item_type: "message",
-            status: "completed",
-            role: "assistant",
-            content: vec![ResponsesOutputContent {
-                content_type: "output_text",
-                text: text.clone(),
-                annotations: vec![],
-            }],
-        }],
-        output_text: text,
-        usage: ResponsesUsage {
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            total_tokens: total,
-        },
-    }
-}
-
-struct MpscEventStream(mpsc::Receiver<Event>);
+pub(crate) struct MpscEventStream(pub(crate) mpsc::Receiver<Event>);
 
 impl Stream for MpscEventStream {
     type Item = Result<Event, Infallible>;

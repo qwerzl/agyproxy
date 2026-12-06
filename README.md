@@ -11,7 +11,7 @@ Instead of spoofing internal headers or reverse-engineering OAuth secrets, `agyp
 - **Full OpenAI API workflow**:
   - `GET /v1/models` & `GET /v1/models/{model}` (live subscription catalog + family aliases)
   - `POST /v1/chat/completions` (`stream: true` SSE & `stream: false`, multi-turn history, `reasoning_effort`, `reasoning_content`, base64 `image_url` vision, `response_format` JSON mode, `tools` / `tool_calls` function calling, `stop`, `stream_options.include_usage`, and instant upstream turn cancellation on client disconnect)
-  - `POST /v1/responses` (OpenAI Responses API, streaming & non-streaming)
+  - `POST /v1/responses` (streaming & non-streaming, flat function definitions, function calls and tool-result continuation)
   - `GET /v1/usage` (live 5-hour & weekly subscription quota limits JSON)
   - `GET /health`
 - **Built-in Dioxus SSR Usage Dashboard (`/ui`)**:
@@ -216,6 +216,23 @@ terms still apply to proxying and account rotation.
 
 Development tests require Python 3 for the local fake CLI/ACP fixture. They do
 not call Google or consume subscription quota.
+
+Both API endpoints are stateless. For Responses, send the complete `input`
+history, including earlier response `output` items and `function_call_output`
+items with their original `call_id`. `previous_response_id` and stored item
+references return an explicit error because the proxy does not store conversations.
+Client-executed function tools are supported; OpenAI-hosted built-in tools are not.
+
+Each request logs a `Prepared conversation for ACP` summary with its response ID,
+resolved model, tool-definition count, message/tool counts, unmatched tool-result
+count, and incoming/prepared text sizes. These summaries contain no prompt text,
+function arguments, file contents or API keys. Compare consecutive summaries to
+check whether history reached the proxy and how much was forwarded to ACP.
+
+```sh
+cargo build --locked
+python3 tests/test_conversation_history.py target/debug/agyproxy
+```
 
 ## API key management
 
