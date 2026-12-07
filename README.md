@@ -237,10 +237,12 @@ session's private MCP reader. Recovery requires a matching result for each
 historical call and does not execute those calls. Provider-private reasoning is
 available only in the original live session.
 
-Tool-call responses use per-generation counters in the CLI's local session database. Each
-HTTP response reports the new input and output tokens since the preceding
-response. Input tokens include cache reads. The final response reconciles the
-official ACP prompt totals. A missing reasoning breakdown is left unknown.
+Tool-call responses use per-generation counters in the CLI's local session database. OpenAI
+usage reports the last model generation so internal MCP reads do not multiply
+the context size seen by clients. Input includes cached tokens. The dashboard
+counts all generations and reconciles them with the official ACP prompt totals.
+When the CLI has no current generation record, the API uses the reconciled
+usage since the preceding response. A missing reasoning breakdown is left unknown.
 For an account wrapper that changes HOME, set `cli_home` in that account's
 configuration to the wrapper's home directory.
 

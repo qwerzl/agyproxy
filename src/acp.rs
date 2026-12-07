@@ -89,6 +89,27 @@ pub enum AcpContentBlock {
     },
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TurnUsage {
+    pub aggregate: AcpUsage,
+    pub last_generation: Option<AcpUsage>,
+}
+
+impl TurnUsage {
+    pub fn response_usage(&self) -> &AcpUsage {
+        self.last_generation.as_ref().unwrap_or(&self.aggregate)
+    }
+}
+
+impl From<AcpUsage> for TurnUsage {
+    fn from(aggregate: AcpUsage) -> Self {
+        Self {
+            aggregate,
+            last_generation: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum AcpStreamEvent {
     TextDelta(String),
@@ -96,7 +117,7 @@ pub enum AcpStreamEvent {
     ToolCalls(Vec<crate::openai::ToolCall>),
     Completed {
         stop_reason: String,
-        usage: AcpUsage,
+        usage: TurnUsage,
     },
     Error(ApiError),
 }
@@ -881,7 +902,7 @@ impl AcpPool {
                                     .cloned()
                                     .and_then(|u| serde_json::from_value(u).ok())
                                     .unwrap_or_default();
-                                let _ = out_tx.send(AcpStreamEvent::Completed { stop_reason, usage }).await;
+                                let _ = out_tx.send(AcpStreamEvent::Completed { stop_reason, usage: usage.into() }).await;
                             }
                             Err(err) => {
                                 let _ = out_tx.send(AcpStreamEvent::Error(err)).await;
@@ -965,7 +986,7 @@ impl AcpClientSession {
                         let event = match result {
                             Ok(value) => AcpStreamEvent::Completed {
                                 stop_reason:value["stopReason"].as_str().unwrap_or("end_turn").to_string(),
-                                usage:serde_json::from_value(value["usage"].clone()).unwrap_or_default(),
+                                usage:serde_json::from_value::<AcpUsage>(value["usage"].clone()).unwrap_or_default().into(),
                             },
                             Err(error) => AcpStreamEvent::Error(error),
                         };

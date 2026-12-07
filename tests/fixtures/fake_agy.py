@@ -76,6 +76,11 @@ def native_prompt(request):
             with sqlite3.connect(dbdir/(sid+'.db')) as db:
                 db.execute('CREATE TABLE IF NOT EXISTS gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)')
                 db.execute('INSERT INTO gen_metadata VALUES(0,?)',(bytes([0x0a,len(model)])+model,))
+                if 'PARALLEL_TOOL_TEST' in prompt:
+                    # An internal generation preceding the client-visible call.
+                    prior = bytes.fromhex('0a0c220a10071802280548015001')
+                    db.execute('UPDATE gen_metadata SET idx = 1 WHERE idx = 0')
+                    db.execute('INSERT INTO gen_metadata VALUES(0,?)',(prior,))
             result = mcp('tools/call', {'name':'call_tools','arguments':{'calls':[{'name':name,'arguments':{'path':name+'.md'}} for name in names]}})
             batch = json.loads(result['content'][0]['text'])
             outputs = batch['results']
@@ -97,8 +102,10 @@ def native_prompt(request):
             updates = [json.loads(read_value(item))[0]['text'] for item in batch['user_messages']]
             text('History received; task complete.' + ''.join(update[-15:] for update in updates))
             session['finished'] = True
+        extra = 'PARALLEL_TOOL_TEST' in prompt
         emit({'jsonrpc':'2.0','id':request['id'],'result':{'stopReason':'end_turn','usage':{
-            'inputTokens':150,'cachedReadTokens':100,'outputTokens':25,'thoughtTokens':12,'totalTokens':275}}})
+            'inputTokens':150+7*extra,'cachedReadTokens':100+5*extra,'outputTokens':25+2*extra,
+            'thoughtTokens':12+extra,'totalTokens':275+14*extra}}})
     except Exception as error:
         emit({'jsonrpc':'2.0','id':request['id'],'error':{'code':-32603,'message':str(error)}})
 

@@ -750,7 +750,7 @@ impl NativeStore {
                                         if text.trim().is_empty() { return Err(ApiError::internal("Native turn ended without assistant text or client function calls")); }
                                         history.push(assistant_hash(&text));
                                         conversation.stream = None;
-                                        let usage = conversation.usage.boundary(Some(&usage)).await;
+                                        let usage = conversation.usage.boundary(Some(&usage.aggregate)).await;
                                         return Ok(AcpStreamEvent::Completed {stop_reason,usage});
                                     }
                                     Some(AcpStreamEvent::Error(error)) => return Err(error),

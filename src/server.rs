@@ -16,7 +16,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 
 use crate::accounts::{AccountPool, UsageSnapshot};
-use crate::acp::{AcpStreamEvent, AcpUsage};
+use crate::acp::{AcpStreamEvent, AcpUsage, TurnUsage};
 use crate::config::ServeArgs;
 use crate::diagnostics::ConversationSummary;
 use crate::error::ApiError;
@@ -482,7 +482,7 @@ pub(crate) async fn chat_completion(
         let mut full_text = String::new();
         let mut full_reasoning = String::new();
         let mut final_stop_reason = "end_turn".to_string();
-        let mut final_usage = AcpUsage::default();
+        let mut final_usage = TurnUsage::default();
         let mut native_calls = Vec::new();
 
         while let Some(ev) = acp_rx.recv().await {
@@ -504,7 +504,7 @@ pub(crate) async fn chat_completion(
                         false,
                         "error",
                         started_at,
-                        &final_usage,
+                        &final_usage.aggregate,
                         Some(err.message.clone()),
                     );
                     return Err(err);
@@ -520,7 +520,7 @@ pub(crate) async fn chat_completion(
             false,
             "ok",
             started_at,
-            &final_usage,
+            &final_usage.aggregate,
             None,
         );
 
@@ -578,7 +578,7 @@ pub(crate) async fn chat_completion(
                 },
                 finish_reason,
             }],
-            usage: convert_usage(&final_usage),
+            usage: convert_usage(final_usage.response_usage()),
             system_fingerprint: SYSTEM_FINGERPRINT,
         };
 
@@ -593,7 +593,7 @@ pub(crate) async fn chat_completion(
 
     tokio::spawn(async move {
         let mut final_stop_reason = "end_turn".to_string();
-        let mut final_usage = AcpUsage::default();
+        let mut final_usage = TurnUsage::default();
 
         // 1. Emit initial assistant role delta
         let role_chunk = ChatCompletionChunk {
@@ -622,7 +622,7 @@ pub(crate) async fn chat_completion(
                 true,
                 "cancelled",
                 started_at,
-                &final_usage,
+                &final_usage.aggregate,
                 None,
             );
             return;
@@ -646,7 +646,7 @@ pub(crate) async fn chat_completion(
                         true,
                         "cancelled",
                         started_at,
-                        &final_usage,
+                        &final_usage.aggregate,
                         None,
                     );
                     return;
@@ -694,7 +694,7 @@ pub(crate) async fn chat_completion(
                                         true,
                                         "cancelled",
                                         started_at,
-                                        &final_usage,
+                                        &final_usage.aggregate,
                                         None,
                                     );
                                     return;
@@ -756,7 +756,7 @@ pub(crate) async fn chat_completion(
                                             true,
                                             "cancelled",
                                             started_at,
-                                            &final_usage,
+                                            &final_usage.aggregate,
                                             None,
                                         );
                                         return;
@@ -788,7 +788,7 @@ pub(crate) async fn chat_completion(
                                         true,
                                         "cancelled",
                                         started_at,
-                                        &final_usage,
+                                        &final_usage.aggregate,
                                         None,
                                     );
                                     return;
@@ -809,7 +809,7 @@ pub(crate) async fn chat_completion(
                                 true,
                                 "error",
                                 started_at,
-                                &final_usage,
+                                &final_usage.aggregate,
                                 Some(err.message.clone()),
                             );
                             let err_payload = json!({
@@ -888,7 +888,7 @@ pub(crate) async fn chat_completion(
             true,
             "ok",
             started_at,
-            &final_usage,
+            &final_usage.aggregate,
             None,
         );
 
@@ -922,7 +922,7 @@ pub(crate) async fn chat_completion(
                 created,
                 model: resolved_model,
                 choices: vec![],
-                usage: convert_usage(&final_usage),
+                usage: convert_usage(final_usage.response_usage()),
                 system_fingerprint: SYSTEM_FINGERPRINT,
             };
             if send_sse_json(&sse_tx, &usage_chunk).await.is_err() {

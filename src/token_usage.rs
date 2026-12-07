@@ -7,7 +7,7 @@ use std::time::Duration;
 use prost::Message;
 use rusqlite::{Connection, OpenFlags};
 
-use crate::acp::AcpUsage;
+use crate::acp::{AcpUsage, TurnUsage};
 
 #[derive(Message)]
 struct Generation {
@@ -67,7 +67,7 @@ impl Counts {
     }
 }
 
-fn new_generations(path: &Path, after: i64) -> rusqlite::Result<(i64, Counts)> {
+fn new_generations(path: &Path, after: i64) -> rusqlite::Result<(i64, Counts, Option<AcpUsage>)> {
     let db = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -78,6 +78,7 @@ fn new_generations(path: &Path, after: i64) -> rusqlite::Result<(i64, Counts)> {
     let mut rows = statement.query([after])?;
     let mut last = after;
     let mut delta = Counts::default();
+    let mut latest = None;
     while let Some(row) = rows.next()? {
         let bytes = row.get_ref(1)?.as_blob()?;
         let usage = Generation::decode(bytes).ok().and_then(|g| g.model?.usage);
@@ -93,9 +94,16 @@ fn new_generations(path: &Path, after: i64) -> rusqlite::Result<(i64, Counts)> {
             thoughts: if classified { u.thoughts } else { 0 },
             classified_output: if classified { u.output } else { 0 },
         });
+        latest = Some(AcpUsage {
+            input_tokens: u.uncached,
+            cached_read_tokens: u.cached,
+            output_tokens: u.output,
+            total_tokens: u.uncached.saturating_add(u.cached).saturating_add(u.output),
+            thought_tokens: classified.then_some(u.thoughts),
+        });
         last = row.get(0)?;
     }
-    Ok((last, delta))
+    Ok((last, delta, latest))
 }
 
 pub struct SessionUsage {
@@ -125,12 +133,14 @@ impl SessionUsage {
         }
     }
 
-    pub async fn boundary(&mut self, completed: Option<&AcpUsage>) -> AcpUsage {
+    pub async fn boundary(&mut self, completed: Option<&AcpUsage>) -> TurnUsage {
+        let mut last_generation = None;
         if let Some(path) = self.database.clone() {
             let after = self.last_row;
-            if let Ok(Ok((last, delta))) =
+            if let Ok(Ok((last, delta, latest))) =
                 tokio::task::spawn_blocking(move || new_generations(&path, after)).await
             {
+                last_generation = latest;
                 self.last_row = last;
                 self.from_steps = self.from_steps.add(delta);
             }
@@ -156,13 +166,26 @@ impl SessionUsage {
         let thoughts = total.thoughts - self.reported.thoughts;
         let breakdown_known = total.classified_output - self.reported.classified_output == output
             && thoughts <= output;
+        // ACP can finish before SQLite exposes the last generation. In that case
+        // use the reconciled HTTP delta rather than a stale generation.
+        if self.from_steps.uncached != total.uncached
+            || self.from_steps.cached != total.cached
+            || self.from_steps.output != total.output
+            || (uncached == 0 && cached == 0 && output == 0)
+        {
+            last_generation = None;
+        }
         self.reported = total;
-        AcpUsage {
+        let aggregate = AcpUsage {
             input_tokens: uncached,
             cached_read_tokens: cached,
             output_tokens: output,
             total_tokens: uncached.saturating_add(cached).saturating_add(output),
             thought_tokens: breakdown_known.then_some(thoughts),
+        };
+        TurnUsage {
+            aggregate,
+            last_generation,
         }
     }
 }
