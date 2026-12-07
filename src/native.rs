@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::accounts::AccountPool;
-use crate::acp::{AcpClientSession, AcpContentBlock, AcpStreamEvent, AcpUsage};
+use crate::acp::{AcpClientSession, AcpContentBlock, AcpStreamEvent};
 use crate::error::ApiError;
 use crate::openai::{ChatCompletionRequest, ChatMessage, FunctionCall, ToolCall};
 use crate::translate::{append_message_blocks, extract_text_only, generate_id};
@@ -477,6 +477,7 @@ impl Bridge {
 }
 
 struct Conversation {
+    usage: crate::token_usage::SessionUsage,
     account_name: String,
     session: AcpClientSession,
     bridge: Bridge,
@@ -603,7 +604,7 @@ impl NativeStore {
                     system.unwrap_or_default(),
                     serde_json::to_string(&tools).unwrap()
                 );
-                let (session, account_name) = accounts
+                let (session, account_name, usage) = accounts
                     .open_client_session(model, Some(instructions), spec)
                     .await?;
                 let entry = Arc::new(Entry {
@@ -612,6 +613,7 @@ impl NativeStore {
                     used: Mutex::new(Instant::now()),
                     valid: AtomicBool::new(true),
                     conversation: Arc::new(tokio::sync::Mutex::new(Conversation {
+                        usage,
                         account_name,
                         session,
                         bridge,
@@ -736,7 +738,7 @@ impl NativeStore {
                                 history.extend(batch.calls.iter().cloned().map(Atom::Call).map(|a|a.hash()));
                                 tx.send(AcpStreamEvent::ToolCalls(batch.calls.clone())).await.map_err(|_|ApiError::internal("Client disconnected"))?;
                                 conversation.pending = Some(batch);
-                                return Ok(AcpStreamEvent::Completed {stop_reason:"tool_calls".into(),usage:AcpUsage::default()});
+                                return Ok(AcpStreamEvent::Completed {stop_reason:"tool_calls".into(),usage:conversation.usage.boundary(None).await});
                             }
                             event = stream.as_mut().unwrap().recv() => {
                                 match event {
@@ -748,6 +750,7 @@ impl NativeStore {
                                         if text.trim().is_empty() { return Err(ApiError::internal("Native turn ended without assistant text or client function calls")); }
                                         history.push(assistant_hash(&text));
                                         conversation.stream = None;
+                                        let usage = conversation.usage.boundary(Some(&usage)).await;
                                         return Ok(AcpStreamEvent::Completed {stop_reason,usage});
                                     }
                                     Some(AcpStreamEvent::Error(error)) => return Err(error),

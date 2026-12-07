@@ -109,13 +109,13 @@ impl TelemetryStore {
         }
 
         self.total_prompt_tokens
-            .fetch_add(usage.input_tokens, Ordering::Relaxed);
+            .fetch_add(usage.prompt_tokens(), Ordering::Relaxed);
         self.total_completion_tokens
             .fetch_add(usage.output_tokens, Ordering::Relaxed);
         self.total_cached_tokens
             .fetch_add(usage.cached_read_tokens, Ordering::Relaxed);
         self.total_reasoning_tokens
-            .fetch_add(usage.thought_tokens, Ordering::Relaxed);
+            .fetch_add(usage.thought_tokens.unwrap_or(0), Ordering::Relaxed);
 
         let entry = RequestLogEntry {
             id,
@@ -126,9 +126,9 @@ impl TelemetryStore {
             stream,
             status,
             duration_ms: started_at.elapsed().as_millis() as u64,
-            prompt_tokens: usage.input_tokens,
+            prompt_tokens: usage.prompt_tokens(),
             completion_tokens: usage.output_tokens,
-            reasoning_tokens: usage.thought_tokens,
+            reasoning_tokens: usage.thought_tokens.unwrap_or(0),
             error_preview,
         };
 

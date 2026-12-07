@@ -237,6 +237,13 @@ session's private MCP reader. Recovery requires a matching result for each
 historical call and does not execute those calls. Provider-private reasoning is
 available only in the original live session.
 
+Tool-call responses use per-step counters in the CLI session transcript. Each
+HTTP response reports the new input and output tokens since the preceding
+response. Input tokens include cache reads. The final response reconciles the
+official ACP prompt totals. A missing reasoning breakdown is left unknown.
+For an account wrapper that changes HOME, set `cli_home` in that account's
+configuration to the wrapper's home directory.
+
 Limits are 32 retained conversations, 32 MiB of tool results per conversation,
 and 256 MiB of results across the process. Pending native turns use the global
 concurrency allowance. `stop` sequences, `previous_response_id`, stored item

@@ -59,9 +59,21 @@ pub struct AcpUsage {
     #[serde(rename = "cachedReadTokens", default)]
     pub cached_read_tokens: u64,
     #[serde(rename = "thoughtTokens", default)]
-    pub thought_tokens: u64,
+    pub thought_tokens: Option<u64>,
     #[serde(rename = "totalTokens", default)]
     pub total_tokens: u64,
+}
+
+impl AcpUsage {
+    pub fn prompt_tokens(&self) -> u64 {
+        // agy 1.5.25 splits cache reads out of inputTokens. The total
+        // also handles agents whose inputTokens already includes cache hits.
+        if self.total_tokens > 0 && self.total_tokens >= self.output_tokens {
+            self.total_tokens - self.output_tokens
+        } else {
+            self.input_tokens.saturating_add(self.cached_read_tokens)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

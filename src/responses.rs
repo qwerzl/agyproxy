@@ -221,7 +221,7 @@ fn response_object(chat: &Value, output: Vec<Value>, usage: &Value, status: &str
         "usage":if usage.is_null() { Value::Null } else { json!({
             "input_tokens":usage["prompt_tokens"], "output_tokens":usage["completion_tokens"], "total_tokens":usage["total_tokens"],
             "input_tokens_details":{"cached_tokens":usage["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap_or(0)},
-            "output_tokens_details":{"reasoning_tokens":usage["completion_tokens_details"]["reasoning_tokens"].as_u64().unwrap_or(0)}
+            "output_tokens_details":usage["completion_tokens_details"]
         }) }})
 }
 

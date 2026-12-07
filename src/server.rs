@@ -922,7 +922,7 @@ pub(crate) async fn chat_completion(
                 created,
                 model: resolved_model,
                 choices: vec![],
-                usage: Some(convert_usage(&final_usage)),
+                usage: convert_usage(&final_usage),
                 system_fingerprint: SYSTEM_FINGERPRINT,
             };
             if send_sse_json(&sse_tx, &usage_chunk).await.is_err() {

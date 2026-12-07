@@ -174,7 +174,7 @@ pub struct ChatCompletionResponse {
     pub created: u64,
     pub model: String,
     pub choices: Vec<ChatChoice>,
-    pub usage: OpenAiUsage,
+    pub usage: Option<OpenAiUsage>,
     pub system_fingerprint: &'static str,
 }
 

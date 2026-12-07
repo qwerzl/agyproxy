@@ -32,8 +32,8 @@ pub fn generate_id(prefix: &str) -> String {
     format!("{prefix}-{nanos:x}{seq:04x}")
 }
 
-pub fn convert_usage(u: &AcpUsage) -> OpenAiUsage {
-    let prompt_tokens = u.input_tokens;
+pub fn convert_usage(u: &AcpUsage) -> Option<OpenAiUsage> {
+    let prompt_tokens = u.prompt_tokens();
     let completion_tokens = u.output_tokens;
     let total_tokens = if u.total_tokens > 0 {
         u.total_tokens
@@ -41,17 +41,17 @@ pub fn convert_usage(u: &AcpUsage) -> OpenAiUsage {
         prompt_tokens + completion_tokens
     };
 
-    OpenAiUsage {
+    (total_tokens > 0).then(|| OpenAiUsage {
         prompt_tokens,
         completion_tokens,
         total_tokens,
         prompt_tokens_details: Some(PromptTokensDetails {
             cached_tokens: u.cached_read_tokens,
         }),
-        completion_tokens_details: Some(CompletionTokensDetails {
-            reasoning_tokens: u.thought_tokens,
-        }),
-    }
+        completion_tokens_details: u
+            .thought_tokens
+            .map(|reasoning_tokens| CompletionTokensDetails { reasoning_tokens }),
+    })
 }
 
 pub fn map_stop_reason(acp_reason: &str, has_tool_calls: bool, hit_stop_seq: bool) -> &'static str {

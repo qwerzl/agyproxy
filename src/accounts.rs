@@ -19,6 +19,7 @@ const RETRY_INTERVAL: Duration = Duration::from_secs(60);
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AccountConfig {
+    cli_home: Option<PathBuf>,
     name: String,
     agy_bin: String,
     #[serde(default)]
@@ -28,6 +29,7 @@ struct AccountConfig {
 }
 
 struct Account {
+    cli_home: Option<PathBuf>,
     name: String,
     pool: Arc<AcpPool>,
     quota: QuotaStore,
@@ -100,7 +102,14 @@ impl AccountPool {
         model: &str,
         system: Option<String>,
         mcp: serde_json::Value,
-    ) -> Result<(crate::acp::AcpClientSession, String), ApiError> {
+    ) -> Result<
+        (
+            crate::acp::AcpClientSession,
+            String,
+            crate::token_usage::SessionUsage,
+        ),
+        ApiError,
+    > {
         let partner = is_partner_model(model);
         let mut last_error = None;
         for account in &self.accounts {
@@ -146,7 +155,9 @@ impl AccountPool {
                 .unwrap()
                 .insert(model.to_string(), account.name.clone());
             info!(account = %account.name, model, "Opened native client conversation");
-            return Ok((session, account.name.clone()));
+            let usage =
+                crate::token_usage::SessionUsage::new(account.cli_home.as_deref(), session.id());
+            return Ok((session, account.name.clone(), usage));
         }
         Err(last_error.unwrap_or_else(|| {
             ApiError::overloaded(format!("No account has available quota for {model}"))
@@ -184,6 +195,7 @@ impl AccountPool {
                     .map_err(|error| format!("Invalid accounts file: {error}"))?
             }
             None => vec![AccountConfig {
+                cli_home: None,
                 name: "default".into(),
                 agy_bin: args.agy_bin.clone(),
                 runtime_dir: args.runtime_dir.clone(),
@@ -210,6 +222,7 @@ impl AccountPool {
                         .map(|path| path.join(index.to_string()))
                 });
                 Arc::new(Account {
+                    cli_home: account.cli_home.or_else(std::env::home_dir),
                     name: account.name,
                     pool: AcpPool::new(
                         account.agy_bin.clone(),

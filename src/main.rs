@@ -10,6 +10,7 @@ mod quota;
 mod responses;
 mod server;
 mod telemetry;
+mod token_usage;
 mod translate;
 mod ui;
 

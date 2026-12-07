@@ -1,4 +1,5 @@
 """Verify tool-call continuation all the way from HTTP to ACP, without Google."""
+import os
 import http.client
 import json
 from pathlib import Path
@@ -24,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     with (root / 'server.log').open('w') as log:
-        process = subprocess.Popen([binary, '--bind', f'127.0.0.1:{port}', '--agy-bin', str(fake), '--runtime-dir', str(root / 'workspace')], stdout=log, stderr=log)
+        process = subprocess.Popen([binary, '--bind', f'127.0.0.1:{port}', '--agy-bin', str(fake), '--runtime-dir', str(root / 'workspace')], stdout=log, stderr=log, env={**os.environ, "HOME":str(root)})
         try:
             def request(endpoint, body, api_key=None):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
@@ -95,6 +96,8 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                     assert stream_events[-1]['type'] == 'response.completed'
                 else:
                     response = json.loads(data)
+                assert response['usage']['input_tokens'] == 200 and response['usage']['input_tokens_details']['cached_tokens'] == 80
+                assert response['usage']['output_tokens'] == 15 and response['usage']['total_tokens'] == 215
                 calls = [item for item in response['output'] if item['type'] == 'function_call']
                 assert [call['name'] for call in calls] == ['read_note', 'read_other'], response
                 assert len({call['call_id'] for call in calls}) == 2
@@ -117,6 +120,8 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                 status, data = request('/v1/responses', body)
                 assert status == 200, data
                 response = events(data)[-1]['response'] if stream else json.loads(data)
+                assert response['usage']['input_tokens'] == 50 and response['usage']['input_tokens_details']['cached_tokens'] == 20
+                assert response['usage']['output_tokens'] == 10 and response['usage']['total_tokens'] == 60
                 assert response['output_text'] == 'History received; task complete.CAPY_UPDATE_END', response
                 assert all(item['type'] != 'function_call' for item in response['output'])
                 captured = [json.loads(line) for line in (root / 'captured.jsonl').read_text().splitlines()]
