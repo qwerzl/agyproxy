@@ -6,6 +6,7 @@ import threading
 import urllib.request
 import hashlib
 import queue
+import re
 
 root = Path(__file__).parent
 config = json.loads((root / 'config.json').read_text())
@@ -32,11 +33,28 @@ def native_prompt(request):
             data = json.load(response)
         assert 'error' not in data, data
         return data['result']
+    def read_value(record):
+        if 'output' in record:
+            return record['output']
+        data = ''
+        offset = 0
+        while offset is not None:
+            response = mcp('tools/call', {'name':'read_result','arguments':{'call_id':record['call_id'],'offset':offset}})
+            page = json.loads(response['content'][0]['text'])
+            data += page['output']
+            offset = page['next_offset']
+        return data
     try:
         if 'DISCONNECT_TEST' in prompt:
             text('waiting')
             return
-        if session.get('finished'):
+        if 'Resume the supplied conversation.' in prompt:
+            ref = re.search(r'with call_id (history-\w+)', prompt).group(1)
+            history = json.loads(read_value({'call_id':ref}))
+            detail = [read_value(row['data']) for row in history if row['role'] == 'function_call_output']
+            text('Recovered ' + str(len(detail)) + ' completed results: ' + detail[-1][-20:])
+            session['finished'] = True
+        elif session.get('finished'):
             text('Native follow-up received.')
         else:
             assert session['mcp'], 'Native tools missing from session/new'
@@ -50,20 +68,14 @@ def native_prompt(request):
                 assert answer['result']['outcome']['outcome'] == expected, answer
             names = ['read_note','read_other'] if 'PARALLEL_TOOL_TEST' in prompt else ['read_note']
             result = mcp('tools/call', {'name':'call_tools','arguments':{'calls':[{'name':name,'arguments':{'path':name+'.md'}} for name in names]}})
-            outputs = json.loads(result['content'][0]['text'])['results']
+            batch = json.loads(result['content'][0]['text'])
+            outputs = batch['results']
             for output in outputs:
-                text_output = output.get('output')
-                if text_output is None:
-                    text_output = ''
-                    offset = 0
-                    while offset is not None:
-                        result = mcp('tools/call', {'name':'read_result','arguments':{'call_id':output['call_id'],'offset':offset}})
-                        page = json.loads(result['content'][0]['text'])
-                        text_output += page['output']
-                        offset = page['next_offset']
+                text_output = read_value(output)
                 with (root/'native-results.jsonl').open('a') as log:
                     log.write(json.dumps({'session':sid,'id':output['call_id'],'bytes':len(text_output.encode()),'sha256':hashlib.sha256(text_output.encode()).hexdigest()})+'\n')
-            text('History received; task complete.')
+            updates = [json.loads(read_value(item))[0]['text'] for item in batch['user_messages']]
+            text('History received; task complete.' + ''.join(update[-15:] for update in updates))
             session['finished'] = True
         emit({'jsonrpc':'2.0','id':request['id'],'result':{'stopReason':'end_turn'}})
     except Exception as error:

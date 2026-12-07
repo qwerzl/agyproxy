@@ -103,18 +103,24 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                     inputs.append({'type': 'function_call_output', 'call_id': call['call_id'],
                                    'output': f'TOOL_RESULT_SENTINEL_{index}\n' + 'file content\n' * 10000})
                 if not stream:
-                    status, denied = request('/v1/responses', body, api_key='another-client')
-                    assert status == 400 and 'native_history_unavailable' in denied, denied
-                    for mutated in (inputs[:-1], inputs + [inputs[-1]], [{**inputs[0], 'content':'changed history'}] + inputs[1:]):
+                    # A fresh key has no native session. It can recover exactly the data
+                    # it supplies, including parallel results and a trailing user turn.
+                    independent = [*inputs, {'role':'user','content':'continue'}]
+                    independent[-2] = {**independent[-2], 'output':'other-key fixture ' * 500 + 'independent-only-end'}
+                    status, fresh = request('/v1/responses', {**body,'input':independent}, api_key='another-client')
+                    assert status == 200 and 'Recovered 2 completed results: independent-only-end' in fresh, fresh
+                    for mutated in (inputs[:-1], inputs + [inputs[-1]], inputs[:-1] + [{'role':'user','content':'still missing an output'}]):
                         status, denied = request('/v1/responses', {**body,'input':mutated})
                         assert status == 400, denied
+                # Capy supplies user context alongside the two pending tool results.
+                inputs.insert(-1, {'role':'user','content':'extra context ' * 800 + 'CAPY_UPDATE_END'})
                 status, data = request('/v1/responses', body)
                 assert status == 200, data
                 response = events(data)[-1]['response'] if stream else json.loads(data)
-                assert response['output_text'] == 'History received; task complete.', response
+                assert response['output_text'] == 'History received; task complete.CAPY_UPDATE_END', response
                 assert all(item['type'] != 'function_call' for item in response['output'])
                 captured = [json.loads(line) for line in (root / 'captured.jsonl').read_text().splitlines()]
-                prompt = [entry for entry in captured if entry['method'] == 'session/prompt'][-1]
+                prompt = [entry for entry in captured if entry['method'] == 'session/prompt' and 'PARALLEL_TOOL_TEST' in str(entry['params']['prompt'])][-1]
                 assert 'PARALLEL_TOOL_TEST' in json.dumps(prompt['params']['prompt'])
                 assert 'TOOL_RESULT_SENTINEL' not in json.dumps(prompt['params']['prompt'])
                 results = [json.loads(line) for line in (root / 'native-results.jsonl').read_text().splitlines()]

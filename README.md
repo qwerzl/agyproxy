@@ -225,14 +225,15 @@ real tool history and reasoning. Earlier tool events are never replayed as XML o
 plain assistant/user messages. Large results remain available through a private
 paginated MCP reader instead of relying on the CLI's truncated output preview.
 
-Tool conversations are stateful and isolated by API key, model, instructions,
-function definitions, and an exact history fingerprint. Keep those settings stable
-and use the same proxy process. Sessions expire after one idle hour or a restart.
-Old chats created by the earlier text adapter cannot be imported. Missing or
-changed history returns `native_history_unavailable`; start a new chat. A native
-conversation stays on its original Google account. Quota failure ends that turn;
-new conversations can select the next available account. Native history cannot
-be transferred between accounts through ACP, so no tool request is replayed.
+A continuation may include new user messages alongside all pending tool results.
+The live MCP batch returns those updates with the results. The proxy reuses a
+session when its API key, model, instructions, function definitions, and history
+match. When a session expires, the process restarts, or a client switches routes,
+the proxy can start a fresh session from the complete history in the request.
+It makes the ordered transcript and completed outputs available through the
+session's private MCP reader. Recovery requires a matching result for each
+historical call and does not execute those calls. Provider-private reasoning is
+available only in the original live session.
 
 Limits are 32 retained conversations, 32 MiB of tool results per conversation,
 and 256 MiB of results across the process. Pending native turns use the global

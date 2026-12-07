@@ -100,6 +100,42 @@ struct Results {
     bytes: usize,
     budget: Arc<AtomicUsize>,
 }
+impl Results {
+    // Each new value is private to this bridge. Charge it before making it readable.
+    fn insert_all(&mut self, entries: Vec<(String, String)>) -> Result<(), ApiError> {
+        let bytes = entries
+            .iter()
+            .map(|(id, value)| id.len() + value.len())
+            .sum::<usize>();
+        if self.bytes + bytes > 32 * 1024 * 1024
+            || self
+                .budget
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(bytes)
+                        .filter(|next| *next <= MAX_RESULT_BYTES)
+                })
+                .is_err()
+        {
+            return Err(ApiError::overloaded(
+                "Tool history exceeds the proxy storage limit",
+            ));
+        }
+        self.bytes += bytes;
+        self.values.extend(entries);
+        Ok(())
+    }
+}
+
+fn readable(id: String, value: String, cache: &mut Vec<(String, String)>, inline: bool) -> Value {
+    if inline {
+        json!({"output":value})
+    } else {
+        let reference = json!({"call_id":id,"bytes":value.len(),"read_with":"read_result"});
+        cache.push((id, value));
+        reference
+    }
+}
+
 impl Drop for Results {
     fn drop(&mut self) {
         self.budget.fetch_sub(self.bytes, Ordering::Relaxed);
@@ -274,16 +310,90 @@ impl Bridge {
         ))
     }
 
+    // A client can send a complete transcript originating on another worker or
+    // provider. Seed only from the HTTP request, never another cached session.
+    fn restore(&self, history: &[Atom]) -> Result<Vec<AcpContentBlock>, ApiError> {
+        let last_event = history
+            .iter()
+            .rposition(|a| !matches!(a, Atom::User(_)))
+            .unwrap();
+        let mut cache = Vec::new();
+        let mut records = Vec::new();
+        let mut calls = HashSet::new();
+        let mut completed = HashSet::new();
+        for atom in &history[..=last_event] {
+            let (role, value) = match atom {
+                Atom::User(parts) => ("user", json!(parts)),
+                Atom::Assistant(text) => ("assistant", json!(text)),
+                Atom::Call(call) => {
+                    if !calls.insert(&call.id) {
+                        return Err(ApiError::bad_request(
+                            "Duplicate historical function call ID",
+                        ));
+                    }
+                    ("function_call", json!(call))
+                }
+                Atom::Result(id, text) => {
+                    if !calls.contains(id) || !completed.insert(id) {
+                        return Err(ApiError::bad_request(
+                            "Unknown or duplicate historical tool result ID",
+                        ));
+                    }
+                    let data = readable(
+                        generate_id("history"),
+                        text.clone(),
+                        &mut cache,
+                        text.len() < 1500,
+                    );
+                    records.push(json!({"role":"function_call_output","call_id":id,"data":data}));
+                    continue;
+                }
+            };
+            let data = value.to_string();
+            let inline = data.len() < 1500;
+            records.push(json!({"role":role,"data":readable(generate_id("history"), data, &mut cache, inline)}));
+        }
+        if calls.len() != completed.len() {
+            return Err(ApiError::bad_request("Missing historical tool results"));
+        }
+        let manifest = serde_json::to_string(&records).unwrap();
+        let reference = generate_id("history");
+        cache.push((reference.clone(), manifest));
+        self.state.results.lock().unwrap().insert_all(cache)?;
+        let mut blocks = vec![AcpContentBlock::Text {
+            text: format!(
+                "Resume the supplied conversation. Read its ordered history using client.read_result with call_id {reference}, starting at offset 0. Follow next_offset and content references as needed. Previous function calls have already finished. Use their recorded outputs. Continue from the latest user request."
+            ),
+        }];
+        for atom in &history[last_event + 1..] {
+            if let Atom::User(parts) = atom {
+                blocks.extend(parts.clone());
+            }
+        }
+        Ok(blocks)
+    }
+
     fn outputs(&self, batch: &Batch, suffix: &[Atom]) -> Result<Value, ApiError> {
         let mut outputs = HashMap::new();
+        let mut updates = Vec::new();
+        let mut cache = Vec::new();
         for atom in suffix {
-            let Atom::Result(id, text) = atom else {
-                return Err(ApiError::bad_request(
-                    "Submit the pending tool results before sending another user turn",
-                ));
-            };
-            if outputs.insert(id.as_str(), text.as_str()).is_some() {
-                return Err(ApiError::bad_request("Duplicate tool result ID"));
+            match atom {
+                Atom::Result(id, text) => {
+                    if outputs.insert(id.as_str(), text.as_str()).is_some() {
+                        return Err(ApiError::bad_request("Duplicate tool result ID"));
+                    }
+                }
+                Atom::User(parts) => {
+                    let data = serde_json::to_string(parts).unwrap();
+                    let inline = data.len() < 1500;
+                    updates.push(readable(generate_id("user"), data, &mut cache, inline));
+                }
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "Unexpected assistant event after pending client functions",
+                    ));
+                }
             }
         }
         if outputs.len() != batch.calls.len()
@@ -296,30 +406,26 @@ impl Bridge {
                 "Tool results must match every pending call ID exactly once",
             ));
         }
-        let bytes = outputs.values().map(|s| s.len()).sum::<usize>();
-        let mut cache = self.state.results.lock().unwrap();
-        if cache.bytes + bytes > 32 * 1024 * 1024
-            || cache
-                .budget
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
-                    used.checked_add(bytes)
-                        .filter(|next| *next <= MAX_RESULT_BYTES)
-                })
-                .is_err()
-        {
-            return Err(ApiError::overloaded(
-                "Native tool result storage is full. Start a new conversation with smaller tool outputs.",
-            ));
-        }
-        cache.bytes += bytes;
-        let inline = bytes < 4000;
-        let results: Vec<_> = batch.calls.iter().map(|call| {
-            let text = outputs[call.id.as_str()];
-            cache.values.insert(call.id.clone(), text.to_string());
-            if inline { json!({"call_id":call.id,"name":call.function.name,"output":text}) }
-            else { json!({"call_id":call.id,"name":call.function.name,"bytes":text.len(),"read_with":"read_result"}) }
-        }).collect();
-        Ok(json!({"content":[{"type":"text","text":json!({"results":results}).to_string()}]}))
+        let inline = outputs.values().map(|s| s.len()).sum::<usize>() < 4000;
+        let results: Vec<_> = batch
+            .calls
+            .iter()
+            .map(|call| {
+                let mut record = readable(
+                    call.id.clone(),
+                    outputs[call.id.as_str()].to_owned(),
+                    &mut cache,
+                    inline,
+                );
+                record["call_id"] = json!(call.id);
+                record["name"] = json!(call.function.name);
+                record
+            })
+            .collect();
+        self.state.results.lock().unwrap().insert_all(cache)?;
+        Ok(
+            json!({"content":[{"type":"text","text":json!({"results":results,"user_messages":updates}).to_string()}]}),
+        )
     }
 }
 
@@ -433,23 +539,20 @@ impl NativeStore {
             })
             .max_by_key(|(len, _)| *len)
             .map(|(_, e)| e);
+        let mut restored = None;
         let entry = match entry {
             Some(entry) => entry,
             None => {
-                if input.iter().any(|a| !matches!(a, Atom::User(_))) {
-                    let mut error = ApiError::bad_request(
-                        "Native conversation history is unavailable or changed. Start a new chat after a proxy restart, model/tool configuration change, or one hour of inactivity. Historical tool events cannot be imported through ACP.",
-                    );
-                    error.code = Some("native_history_unavailable");
-                    return Err(error);
-                }
                 if input.is_empty() {
                     return Err(ApiError::bad_request("A user message is required"));
                 }
                 let (bridge, spec) =
                     Bridge::new(names, allowed.clone(), self.result_bytes.clone()).await?;
+                if input.iter().any(|a| !matches!(a, Atom::User(_))) {
+                    restored = Some(bridge.restore(&input)?);
+                }
                 let instructions = format!(
-                    "{}\n\nClient functions are executed through MCP client.call_tools. Send independent calls together in its calls array. Never print or simulate a tool call or result. Wait for actual results. Large results remain available through client.read_result with call_id and byte offset; read the pages needed to answer. Function definitions:\n{}",
+                    "{}\n\nClient functions are executed through MCP client.call_tools. Send independent calls together in its calls array. Never print or simulate a tool call or result. Wait for actual results. The user_messages field of a batch contains additional user messages supplied alongside completed results, in order. Apply those updates before continuing. Large results remain available through client.read_result with call_id and byte offset; read the pages needed to answer. Function definitions:\n{}",
                     system.unwrap_or_default(),
                     serde_json::to_string(&tools).unwrap()
                 );
@@ -490,11 +593,17 @@ impl NativeStore {
             error
         })?;
         let prefix = entry.history.lock().unwrap().len();
+        if prefix > 0 && !hashes.starts_with(&entry.history.lock().unwrap()) {
+            return Err(ApiError::bad_request(
+                "Conversation advanced during this request",
+            ));
+        }
         let suffix = &input[prefix..];
         tracing::info!(
             request_id,
             native_session = conversation.session.id(),
             reused = prefix > 0,
+            restored_history = restored.is_some(),
             retained_events = prefix,
             new_events = suffix.len(),
             pending_calls = conversation.pending.as_ref().map_or(0, |b| b.calls.len()),
@@ -512,12 +621,14 @@ impl NativeStore {
                 ));
             }
         } else {
-            let mut blocks = Vec::new();
-            for atom in suffix {
-                let Atom::User(parts) = atom else {
-                    return Err(ApiError::bad_request("Expected a new user turn"));
-                };
-                blocks.extend(parts.clone());
+            let mut blocks = restored.unwrap_or_default();
+            if blocks.is_empty() {
+                for atom in suffix {
+                    let Atom::User(parts) = atom else {
+                        return Err(ApiError::bad_request("Expected a new user turn"));
+                    };
+                    blocks.extend(parts.clone());
+                }
             }
             if let Some(choice) = request
                 .tool_choice
