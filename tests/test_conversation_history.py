@@ -98,6 +98,7 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                     response = json.loads(data)
                 assert response['usage']['input_tokens'] == 200 and response['usage']['input_tokens_details']['cached_tokens'] == 80
                 assert response['usage']['output_tokens'] == 15 and response['usage']['total_tokens'] == 215
+                assert response['usage']['output_tokens_details']['reasoning_tokens'] == 9
                 calls = [item for item in response['output'] if item['type'] == 'function_call']
                 assert [call['name'] for call in calls] == ['read_note', 'read_other'], response
                 assert len({call['call_id'] for call in calls}) == 2
@@ -122,6 +123,7 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                 response = events(data)[-1]['response'] if stream else json.loads(data)
                 assert response['usage']['input_tokens'] == 50 and response['usage']['input_tokens_details']['cached_tokens'] == 20
                 assert response['usage']['output_tokens'] == 10 and response['usage']['total_tokens'] == 60
+                assert response['usage']['output_tokens_details']['reasoning_tokens'] == 3
                 assert response['output_text'] == 'History received; task complete.CAPY_UPDATE_END', response
                 assert all(item['type'] != 'function_call' for item in response['output'])
                 captured = [json.loads(line) for line in (root / 'captured.jsonl').read_text().splitlines()]

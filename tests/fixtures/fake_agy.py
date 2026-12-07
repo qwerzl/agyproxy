@@ -6,6 +6,7 @@ import threading
 import urllib.request
 import hashlib
 import queue
+import sqlite3
 import re
 
 root = Path(__file__).parent
@@ -67,9 +68,14 @@ def native_prompt(request):
                 answer = wait.get(timeout=5)
                 assert answer['result']['outcome']['outcome'] == expected, answer
             names = ['read_note','read_other'] if 'PARALLEL_TOOL_TEST' in prompt else ['read_note']
-            logdir = Path.home()/'.gemini/antigravity-cli/brain'/sid/'.system_generated/logs'
-            logdir.mkdir(parents=True, exist_ok=True)
-            (logdir/'transcript.jsonl').write_text(json.dumps({'step_index':1,'type':'PLANNER_RESPONSE','status':'DONE','input_tokens':120,'cache_read_tokens':80,'output_tokens':15})+'\n')
+            dbdir = Path.home()/'.gemini/antigravity-cli/conversations'
+            dbdir.mkdir(parents=True, exist_ok=True)
+            # ModelUsage {input:120, output:15, cached:80, thinking:9, visible:6}.
+            usage = bytes.fromhex('1078180f285048095006')
+            model = bytes([0x22,len(usage)]) + usage
+            with sqlite3.connect(dbdir/(sid+'.db')) as db:
+                db.execute('CREATE TABLE IF NOT EXISTS gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)')
+                db.execute('INSERT INTO gen_metadata VALUES(0,?)',(bytes([0x0a,len(model)])+model,))
             result = mcp('tools/call', {'name':'call_tools','arguments':{'calls':[{'name':name,'arguments':{'path':name+'.md'}} for name in names]}})
             batch = json.loads(result['content'][0]['text'])
             outputs = batch['results']
@@ -92,7 +98,7 @@ def native_prompt(request):
             text('History received; task complete.' + ''.join(update[-15:] for update in updates))
             session['finished'] = True
         emit({'jsonrpc':'2.0','id':request['id'],'result':{'stopReason':'end_turn','usage':{
-            'inputTokens':150,'cachedReadTokens':100,'outputTokens':25,'totalTokens':275}}})
+            'inputTokens':150,'cachedReadTokens':100,'outputTokens':25,'thoughtTokens':12,'totalTokens':275}}})
     except Exception as error:
         emit({'jsonrpc':'2.0','id':request['id'],'error':{'code':-32603,'message':str(error)}})
 

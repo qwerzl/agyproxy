@@ -237,7 +237,7 @@ session's private MCP reader. Recovery requires a matching result for each
 historical call and does not execute those calls. Provider-private reasoning is
 available only in the original live session.
 
-Tool-call responses use per-step counters in the CLI session transcript. Each
+Tool-call responses use per-generation counters in the CLI's local session database. Each
 HTTP response reports the new input and output tokens since the preceding
 response. Input tokens include cache reads. The final response reconciles the
 official ACP prompt totals. A missing reasoning breakdown is left unknown.
