@@ -72,6 +72,17 @@ def native_prompt(request):
             outputs = batch['results']
             for output in outputs:
                 text_output = read_value(output)
+                if 'first_text' in output:
+                    assert text_output.startswith(output['first_text']) and text_output.endswith(output['last_text'])
+                    # Jump to a known passage at the end without walking its preceding pages.
+                    needle = text_output[-18:]
+                    r = mcp('tools/call', {'name':'read_result','arguments':{
+                        'call_id':output['call_id'], 'query':needle, 'offset':len(text_output.encode())-18}})
+                    page = json.loads(r['content'][0]['text'])
+                    assert page['found'] and needle in page['output']
+                    r = mcp('tools/call', {'name':'read_result','arguments':{
+                        'call_id':output['call_id'], 'query':needle, 'offset':page['next_search_offset']}})
+                    assert json.loads(r['content'][0]['text'])['found'] is False
                 with (root/'native-results.jsonl').open('a') as log:
                     log.write(json.dumps({'session':sid,'id':output['call_id'],'bytes':len(text_output.encode()),'sha256':hashlib.sha256(text_output.encode()).hexdigest()})+'\n')
             updates = [json.loads(read_value(item))[0]['text'] for item in batch['user_messages']]

@@ -223,7 +223,9 @@ Client functions use a native MCP batch call while the original ACP prompt stays
 open. Returning the client results completes that native call, so the CLI retains
 real tool history and reasoning. Earlier tool events are never replayed as XML or
 plain assistant/user messages. Large results remain available through a private
-paginated MCP reader instead of relying on the CLI's truncated output preview.
+MCP reader. Small outputs are returned inline even when batched with large
+ones, subject to the batch budget. Larger outputs carry bounded previews. The
+reader accepts a literal search term or a UTF-8 byte offset.
 
 A continuation may include new user messages alongside all pending tool results.
 The live MCP batch returns those updates with the results. The proxy reuses a

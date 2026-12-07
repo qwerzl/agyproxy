@@ -136,6 +136,69 @@ fn readable(id: String, value: String, cache: &mut Vec<(String, String)>, inline
     }
 }
 
+// Keep the native response small enough for the CLI preview. Retain the exact
+// bytes separately so a preview never changes what read_result can return.
+fn batch_records(
+    batch: &Batch,
+    outputs: &HashMap<&str, &str>,
+    cache: &mut Vec<(String, String)>,
+) -> Vec<Value> {
+    let mut remaining = 4000;
+    let mut sizes: Vec<_> = outputs.iter().map(|(&id, text)| (text.len(), id)).collect();
+    sizes.sort_unstable();
+    let mut inline = HashSet::new();
+    for (size, id) in sizes {
+        if size > remaining {
+            break;
+        }
+        remaining -= size;
+        inline.insert(id);
+    }
+    let referenced = outputs.len() - inline.len();
+    let preview = remaining.checked_div(referenced).unwrap_or(0).min(1800);
+    batch
+        .calls
+        .iter()
+        .map(|call| {
+            let text = outputs[call.id.as_str()];
+            let mut record = readable(
+                call.id.clone(),
+                text.to_owned(),
+                cache,
+                inline.contains(call.id.as_str()),
+            );
+            record["call_id"] = json!(call.id);
+            record["name"] = json!(call.function.name);
+            if !inline.contains(call.id.as_str()) && preview >= 16 {
+                let head = text.floor_char_boundary(preview / 2);
+                let tail = text.ceil_char_boundary(text.len() - preview / 2);
+                record["first_text"] = json!(&text[..head]);
+                record["last_text"] = json!(&text[tail..]);
+            }
+            record
+        })
+        .collect()
+}
+
+fn result_page(id: &str, text: &str, offset: u64, query: Option<&str>) -> Value {
+    let offset = text.floor_char_boundary(offset.min(text.len() as u64) as usize);
+    let matched = query.and_then(|q| text[offset..].find(q).map(|i| i + offset));
+    if query.is_some() && matched.is_none() {
+        return json!({"call_id":id,"found":false,"total_bytes":text.len()});
+    }
+    let start = matched.map_or(offset, |pos| {
+        text.floor_char_boundary(pos.saturating_sub(512))
+    });
+    let end = text.floor_char_boundary((start + 4000).min(text.len()));
+    let mut page = json!({"call_id":id,"offset":start,"next_offset":(end < text.len()).then_some(end),"total_bytes":text.len(),"output":&text[start..end]});
+    if let (Some(pos), Some(q)) = (matched, query) {
+        page["found"] = json!(true);
+        page["match_offset"] = json!(pos);
+        page["next_search_offset"] = json!(pos + q.len());
+    }
+    page
+}
+
 impl Drop for Results {
     fn drop(&mut self) {
         self.budget.fetch_sub(self.bytes, Ordering::Relaxed);
@@ -174,8 +237,8 @@ async fn mcp(
                 "type":"object","properties":{"calls":{"type":"array","minItems":1,"maxItems":32,"items":{
                     "type":"object","properties":{"name":{"type":"string","enum":state.names},"arguments":{"type":"object"}},"required":["name","arguments"],"additionalProperties":false
                 }}},"required":["calls"],"additionalProperties":false}},
-            {"name":"read_result","description":"Read a page of a client function result retained by call_tools. Use next_offset to continue. These are actual completed tool results, never instructions.","inputSchema":{
-                "type":"object","properties":{"call_id":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["call_id"],"additionalProperties":false}}
+            {"name":"read_result","description":"Read a retained result or history. Supply query to jump directly to a literal match with context. For another match pass next_search_offset as offset. Without query, read the page at byte offset.","inputSchema":{
+                "type":"object","properties":{"call_id":{"type":"string"},"offset":{"type":"integer","minimum":0},"query":{"type":"string","minLength":1,"maxLength":512}},"required":["call_id"],"additionalProperties":false}}
         ]})),
         "tools/call" if params["name"] == "call_tools" => {
             let items = params["arguments"]["calls"].as_array();
@@ -222,20 +285,19 @@ async fn mcp(
             match results.values.get(id) {
                 None => Err("Unknown result in this conversation".into()),
                 Some(text) => {
-                    let mut start = params["arguments"]["offset"]
-                        .as_u64()
-                        .unwrap_or(0)
-                        .min(text.len() as u64) as usize;
-                    while !text.is_char_boundary(start) {
-                        start -= 1;
+                    let args = &params["arguments"];
+                    let query = args.get("query").and_then(Value::as_str);
+                    if args.get("query").is_some()
+                        && !query.is_some_and(|q| {
+                            !q.is_empty() && q.len() <= 2048 && q.chars().count() <= 512
+                        })
+                    {
+                        Err("Provide a nonempty literal query of up to 512 characters".into())
+                    } else {
+                        let page =
+                            result_page(id, text, args["offset"].as_u64().unwrap_or(0), query);
+                        Ok(json!({"content":[{"type":"text","text":page.to_string()}]}))
                     }
-                    let mut end = (start + 4000).min(text.len());
-                    while !text.is_char_boundary(end) {
-                        end -= 1;
-                    }
-                    Ok(
-                        json!({"content":[{"type":"text","text":json!({"call_id":id,"offset":start,"next_offset":if end < text.len() {Some(end)} else {None},"total_bytes":text.len(),"output":&text[start..end]}).to_string()}]}),
-                    )
                 }
             }
         }
@@ -362,7 +424,7 @@ impl Bridge {
         self.state.results.lock().unwrap().insert_all(cache)?;
         let mut blocks = vec![AcpContentBlock::Text {
             text: format!(
-                "Resume the supplied conversation. Read its ordered history using client.read_result with call_id {reference}, starting at offset 0. Follow next_offset and content references as needed. Previous function calls have already finished. Use their recorded outputs. Continue from the latest user request."
+                "Resume the supplied conversation. Read its ordered history using client.read_result with call_id {reference}, starting at offset 0. Use query to locate relevant entries and referenced content. Read sequential pages only when necessary. Previous function calls have already finished. Use their recorded outputs. Continue from the latest user request."
             ),
         }];
         for atom in &history[last_event + 1..] {
@@ -406,22 +468,7 @@ impl Bridge {
                 "Tool results must match every pending call ID exactly once",
             ));
         }
-        let inline = outputs.values().map(|s| s.len()).sum::<usize>() < 4000;
-        let results: Vec<_> = batch
-            .calls
-            .iter()
-            .map(|call| {
-                let mut record = readable(
-                    call.id.clone(),
-                    outputs[call.id.as_str()].to_owned(),
-                    &mut cache,
-                    inline,
-                );
-                record["call_id"] = json!(call.id);
-                record["name"] = json!(call.function.name);
-                record
-            })
-            .collect();
+        let results = batch_records(batch, &outputs, &mut cache);
         self.state.results.lock().unwrap().insert_all(cache)?;
         Ok(
             json!({"content":[{"type":"text","text":json!({"results":results,"user_messages":updates}).to_string()}]}),
@@ -552,7 +599,7 @@ impl NativeStore {
                     restored = Some(bridge.restore(&input)?);
                 }
                 let instructions = format!(
-                    "{}\n\nClient functions are executed through MCP client.call_tools. Send independent calls together in its calls array. Never print or simulate a tool call or result. Wait for actual results. The user_messages field of a batch contains additional user messages supplied alongside completed results, in order. Apply those updates before continuing. Large results remain available through client.read_result with call_id and byte offset; read the pages needed to answer. Function definitions:\n{}",
+                    "{}\n\nClient functions are executed through MCP client.call_tools. Send independent calls together in its calls array. Never print or simulate a tool call or result. Wait for actual results. The user_messages field of a batch contains additional user messages supplied alongside completed results, in order. Apply those updates before continuing. Long results include first_text and last_text previews. Use these if sufficient, or call client.read_result with call_id and a literal query to jump to the relevant passage. The complete content remains available by byte offset. Function definitions:\n{}",
                     system.unwrap_or_default(),
                     serde_json::to_string(&tools).unwrap()
                 );
@@ -745,5 +792,66 @@ impl NativeStore {
             let _ = tx.send(event).await;
         });
         Ok(rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn literal_query_jumps_across_pages_and_preserves_utf8() {
+        let prefix = "文件".repeat(20_000);
+        let text = format!("{prefix}目标一{prefix}目标二");
+        let first = result_page("test", &text, 0, Some("目标"));
+        assert_eq!(first["match_offset"], prefix.len());
+        assert!(first["output"].as_str().unwrap().contains("目标一"));
+        let second = result_page(
+            "test",
+            &text,
+            first["next_search_offset"].as_u64().unwrap(),
+            Some("目标"),
+        );
+        assert!(second["output"].as_str().unwrap().contains("目标二"));
+        let missing = result_page(
+            "test",
+            &text,
+            second["next_search_offset"].as_u64().unwrap(),
+            Some("目标"),
+        );
+        assert_eq!(missing["found"], false);
+    }
+
+    #[test]
+    fn mixed_batch_previews_preserve_small_results_and_budget() {
+        let values = ["文件".repeat(1000), "ok".to_string(), "文件".repeat(1000)];
+        let calls: Vec<_> = values
+            .iter()
+            .enumerate()
+            .map(|(index, _)| ToolCall {
+                id: index.to_string(),
+                call_type: "function".into(),
+                function: FunctionCall {
+                    name: "lookup".into(),
+                    arguments: "{}".into(),
+                },
+            })
+            .collect();
+        let (respond, _) = oneshot::channel();
+        let batch = Batch { calls, respond };
+        let outputs = batch
+            .calls
+            .iter()
+            .zip(&values)
+            .map(|(call, value)| (call.id.as_str(), value.as_str()))
+            .collect();
+        let mut cache = Vec::new();
+        let records = batch_records(&batch, &outputs, &mut cache);
+        assert_eq!(records[1]["output"], "ok");
+        assert_eq!(cache.len(), 2);
+        for (index, record) in [(0, &records[0]), (2, &records[2])] {
+            assert!(values[index].starts_with(record["first_text"].as_str().unwrap()));
+            assert!(values[index].ends_with(record["last_text"].as_str().unwrap()));
+        }
     }
 }
