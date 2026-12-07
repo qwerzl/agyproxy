@@ -17,8 +17,11 @@ use crate::error::ApiError;
 const AGENT_PROFILE_NAME: &str = "agyproxy";
 const AGENT_PROFILE_MARKDOWN: &str = r#"---
 name: agyproxy
-description: Stateless OpenAI-compatible API model responder with no local tools.
+description: OpenAI-compatible responder with client MCP tools and no host tools.
 tools: []
+mcpServers:
+  - name: client
+    tools: [call_tools, read_result]
 mainAgent: true
 subagent: false
 commandExecutionPolicy: off
@@ -27,9 +30,8 @@ commandExecutionPolicy: off
 # System Prompt
 You are an AI model serving completions over an OpenAI-compatible HTTP API.
 Respond directly, accurately, and naturally as the assistant.
-Local host tools are disabled. When appended instructions define client-side functions,
-request them using the specified function-calling protocol. The HTTP client executes
-those functions and supplies their results; do not attempt local execution yourself.
+Local host tools are disabled. Use the client MCP bridge for client-side functions.
+The HTTP client executes those functions and supplies their results.
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -79,6 +81,7 @@ pub enum AcpContentBlock {
 pub enum AcpStreamEvent {
     TextDelta(String),
     ThoughtDelta(String),
+    ToolCalls(Vec<crate::openai::ToolCall>),
     Completed {
         stop_reason: String,
         usage: AcpUsage,
@@ -127,6 +130,7 @@ pub struct AcpWorker {
     alive: AtomicBool,
     pending_rpcs: Mutex<HashMap<u64, oneshot::Sender<Result<Value, RpcError>>>>,
     session_listeners: Mutex<HashMap<String, mpsc::UnboundedSender<AcpStreamEvent>>>,
+    client_sessions: Mutex<std::collections::HashSet<String>>,
     recent_stderr: Mutex<VecDeque<String>>,
     workspace_dir: PathBuf,
     _child: tokio::sync::Mutex<Child>,
@@ -142,6 +146,8 @@ impl AcpWorker {
 
         let mut cmd = Command::new(agy_bin);
         cmd.arg("acp")
+            // Isolate native MCP state across concurrent sessions.
+            .arg("--process-per-session")
             .arg("--include-default-customizations=false")
             .arg("--disable-telemetry");
 
@@ -182,6 +188,7 @@ impl AcpWorker {
             alive: AtomicBool::new(true),
             pending_rpcs: Mutex::new(HashMap::new()),
             session_listeners: Mutex::new(HashMap::new()),
+            client_sessions: Mutex::new(std::collections::HashSet::new()),
             recent_stderr: Mutex::new(VecDeque::with_capacity(16)),
             workspace_dir,
             _child: tokio::sync::Mutex::new(child),
@@ -333,7 +340,15 @@ impl AcpWorker {
                 let id = msg.get("id").cloned().unwrap_or(Value::Null);
                 let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
                 let reply = if method == "session/request_permission" {
-                    if enable_agent_tools {
+                    let client_tool = msg
+                        .pointer("/params/sessionId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| self.client_sessions.lock().unwrap().contains(id))
+                        && matches!(
+                            msg.pointer("/params/toolCall/name").and_then(Value::as_str),
+                            Some("mcp_client_call_tools" | "mcp_client_read_result")
+                        );
+                    if enable_agent_tools || client_tool {
                         let allow_option = msg
                             .pointer("/params/options")
                             .and_then(Value::as_array)
@@ -613,6 +628,44 @@ pub struct AcpPool {
 }
 
 impl AcpPool {
+    pub async fn open_client_session(
+        self: &Arc<Self>,
+        model: &str,
+        system: Option<String>,
+        mcp: Value,
+        concurrency: Arc<Semaphore>,
+    ) -> Result<AcpClientSession, ApiError> {
+        let worker = self.acquire_worker().await?;
+        let mut params = json!({"cwd":self.workspace_dir, "mcpServers":[mcp]});
+        if let Some(system) = system {
+            params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":system}}});
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(30),
+            worker.rpc_call("session/new", params),
+        )
+        .await
+        .map_err(|_| ApiError::timeout("Timed out opening native client session"))??;
+        let id = result["sessionId"]
+            .as_str()
+            .ok_or_else(|| ApiError::internal("Missing native session ID"))?
+            .to_string();
+        let session = AcpClientSession {
+            guard: SessionLifecycleGuard {
+                worker: worker.clone(),
+                session_id: id.clone(),
+                finished: false,
+            },
+            pool: self.clone(),
+            concurrency,
+        };
+        worker.client_sessions.lock().unwrap().insert(id.clone());
+        worker
+            .rpc_call("session/set_model", json!({"sessionId":id,"modelId":model}))
+            .await?;
+        Ok(session)
+    }
+
     pub fn new(
         agy_bin: String,
         runtime_dir: Option<PathBuf>,
@@ -843,6 +896,87 @@ impl AcpPool {
         });
 
         Ok(out_rx)
+    }
+}
+
+/// The CLI owns the native conversation. A tool continuation keeps its prompt RPC open.
+pub struct AcpClientSession {
+    guard: SessionLifecycleGuard,
+    pool: Arc<AcpPool>,
+    concurrency: Arc<Semaphore>,
+}
+
+impl AcpClientSession {
+    pub fn id(&self) -> &str {
+        &self.guard.session_id
+    }
+    pub async fn prompt(
+        &self,
+        blocks: Vec<AcpContentBlock>,
+    ) -> Result<mpsc::Receiver<AcpStreamEvent>, ApiError> {
+        let permit = self.concurrency.clone().try_acquire_owned().map_err(|_| {
+            let mut error =
+                ApiError::overloaded("Maximum concurrent native turns reached; retry shortly.");
+            error.code = Some("proxy_concurrency_limit");
+            error
+        })?;
+        let worker = self.guard.worker.clone();
+        let id = self.guard.session_id.clone();
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        worker
+            .session_listeners
+            .lock()
+            .unwrap()
+            .insert(id.clone(), events_tx);
+        let (tx, rx) = mpsc::channel(128);
+        let pool = self.pool.clone();
+        pool.active_requests.fetch_add(1, Ordering::Relaxed);
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _active = ActiveCounterGuard(&pool.active_requests);
+            let rpc = worker.rpc_call("session/prompt", json!({"sessionId":id,"prompt":blocks}));
+            tokio::pin!(rpc);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        worker.send_notification("session/cancel", json!({"sessionId":id}));
+                        break;
+                    }
+                    event = events_rx.recv() => {
+                        if let Some(event) = event && tx.send(event).await.is_err() { break; }
+                    }
+                    result = &mut rpc => {
+                        while let Ok(event) = events_rx.try_recv() {
+                            if tx.send(event).await.is_err() { break; }
+                        }
+                        let event = match result {
+                            Ok(value) => AcpStreamEvent::Completed {
+                                stop_reason:value["stopReason"].as_str().unwrap_or("end_turn").to_string(),
+                                usage:serde_json::from_value(value["usage"].clone()).unwrap_or_default(),
+                            },
+                            Err(error) => AcpStreamEvent::Error(error),
+                        };
+                        worker.session_listeners.lock().unwrap().remove(&id);
+                        let _ = tx.send(event).await;
+                        return;
+                    }
+                }
+            }
+            worker.session_listeners.lock().unwrap().remove(&id);
+        });
+        Ok(rx)
+    }
+}
+
+impl Drop for AcpClientSession {
+    fn drop(&mut self) {
+        self.guard
+            .worker
+            .client_sessions
+            .lock()
+            .unwrap()
+            .remove(&self.guard.session_id);
     }
 }
 

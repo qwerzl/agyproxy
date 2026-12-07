@@ -4,6 +4,7 @@ mod config;
 mod diagnostics;
 mod error;
 mod keys;
+mod native;
 mod openai;
 mod quota;
 mod responses;
@@ -99,6 +100,7 @@ async fn run_serve(args: ServeArgs) -> Result<(), String> {
     }
 
     let state = AppState {
+        native: crate::native::NativeStore::new(),
         accounts,
         telemetry: Arc::new(TelemetryStore::new()),
         api_keys: Arc::new(api_keys),

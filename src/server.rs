@@ -38,6 +38,7 @@ pub const SESSION_COOKIE_NAME: &str = "agyproxy_key";
 
 #[derive(Clone)]
 pub struct AppState {
+    pub native: Arc<crate::native::NativeStore>,
     pub accounts: Arc<AccountPool>,
     pub telemetry: Arc<TelemetryStore>,
     pub api_keys: Arc<Vec<String>>,
@@ -202,7 +203,7 @@ async fn auth_middleware(
     }
 }
 
-fn extract_bearer_or_header_key(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn extract_bearer_or_header_key(headers: &HeaderMap) -> Option<&str> {
     if let Some(auth) = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -359,15 +360,17 @@ async fn get_model(
 
 async fn chat_completions(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Response, ApiError> {
-    chat_completion(state, req, "/v1/chat/completions").await
+    chat_completion(state, req, "/v1/chat/completions", headers).await
 }
 
 pub(crate) async fn chat_completion(
     state: AppState,
     req: ChatCompletionRequest,
     endpoint: &'static str,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let started_at = Instant::now();
     let requested_model = req.model.clone();
@@ -382,15 +385,37 @@ pub(crate) async fn chat_completion(
     )?;
 
     let max_toks = req.max_completion_tokens.or(req.max_tokens);
+    let native = req.tools.as_ref().is_some_and(|tools| !tools.is_empty())
+        || req
+            .messages
+            .iter()
+            .any(|m| m.role == "tool" || m.tool_calls.as_ref().is_some_and(|c| !c.is_empty()));
+    let mut native_messages: Vec<_> = req
+        .messages
+        .iter()
+        .filter(|m| matches!(m.role.as_str(), "system" | "developer"))
+        .cloned()
+        .collect();
+    native_messages.push(crate::openai::ChatMessage {
+        role: "user".into(),
+        content: None,
+        name: None,
+        tool_calls: None,
+        tool_call_id: None,
+    });
     let prepared = prepare_chat_prompt(
-        &req.messages,
+        if native {
+            &native_messages
+        } else {
+            &req.messages
+        },
         req.response_format.as_ref(),
-        req.tools.as_deref(),
+        if native { None } else { req.tools.as_deref() },
         req.tool_choice.as_ref(),
         max_toks,
     )?;
 
-    let stops = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let stops = req.stop.clone().map(|s| s.into_vec()).unwrap_or_default();
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let completion_id = generate_id(if endpoint == "/v1/responses" {
         "resp"
@@ -400,6 +425,7 @@ pub(crate) async fn chat_completion(
     tracing::info!(
         request_id = %completion_id,
         endpoint,
+        native_tools = native,
         requested_model = %req.model,
         resolved_model = %resolved_model,
         has_reasoning_effort = req.reasoning_effort.is_some(),
@@ -412,15 +438,29 @@ pub(crate) async fn chat_completion(
 
     state.telemetry.record_start(req.stream);
 
-    let mut acp_rx = match state
-        .accounts
-        .start_prompt_stream(
-            resolved_model.clone(),
-            prepared.system_prompt,
-            prepared.blocks,
-        )
-        .await
-    {
+    let start = if native {
+        state
+            .native
+            .start(
+                &state.accounts,
+                extract_bearer_or_header_key(&headers).unwrap_or("anonymous"),
+                &resolved_model,
+                &req,
+                prepared.system_prompt.clone(),
+                &completion_id,
+            )
+            .await
+    } else {
+        state
+            .accounts
+            .start_prompt_stream(
+                resolved_model.clone(),
+                prepared.system_prompt,
+                prepared.blocks,
+            )
+            .await
+    };
+    let mut acp_rx = match start {
         Ok(rx) => rx,
         Err(err) => {
             state.telemetry.record_finish(
@@ -443,11 +483,13 @@ pub(crate) async fn chat_completion(
         let mut full_reasoning = String::new();
         let mut final_stop_reason = "end_turn".to_string();
         let mut final_usage = AcpUsage::default();
+        let mut native_calls = Vec::new();
 
         while let Some(ev) = acp_rx.recv().await {
             match ev {
                 AcpStreamEvent::TextDelta(t) => full_text.push_str(&t),
                 AcpStreamEvent::ThoughtDelta(t) => full_reasoning.push_str(&t),
+                AcpStreamEvent::ToolCalls(calls) => native_calls.extend(calls),
                 AcpStreamEvent::Completed { stop_reason, usage } => {
                     final_stop_reason = stop_reason;
                     final_usage = usage;
@@ -494,7 +536,20 @@ pub(crate) async fn chat_completion(
             truncated_text
         };
 
-        let (content, tool_calls) = if prepared.tools_enabled {
+        let (content, tool_calls) = if native {
+            (
+                if normalized_text.is_empty() {
+                    None
+                } else {
+                    Some(normalized_text)
+                },
+                if native_calls.is_empty() {
+                    None
+                } else {
+                    Some(native_calls)
+                },
+            )
+        } else if prepared.tools_enabled {
             let (c, calls) = parse_tool_calls_batch(&normalized_text);
             (c, if calls.is_empty() { None } else { Some(calls) })
         } else {
@@ -574,6 +629,7 @@ pub(crate) async fn chat_completion(
         }
 
         let mut tool_parser = ToolStreamParser::default();
+        let mut native_call_count = 0;
         let mut stop_buffer = String::new();
         let mut hit_stop_seq = false;
 
@@ -601,6 +657,16 @@ pub(crate) async fn chat_completion(
                         break;
                     };
                     match ev {
+                        AcpStreamEvent::ToolCalls(calls) => {
+                            for call in calls {
+                                let delta = crate::openai::ToolCallDelta {
+                                    index:native_call_count, id:Some(call.id), call_type:Some("function"),
+                                    function:Some(crate::openai::FunctionCallDelta {name:Some(call.function.name),arguments:Some(call.function.arguments)}),
+                                };
+                                native_call_count += 1;
+                                if emit_parsed_stream_item(&sse_tx,&completion_id,created,&resolved_model,StreamParsedItem::ToolCall(delta)).await.is_err() { return; }
+                            }
+                        }
                         AcpStreamEvent::ThoughtDelta(thought) => {
                             if include_reasoning && !thought.is_empty() {
                                 let chunk = ChatCompletionChunk {
@@ -828,7 +894,7 @@ pub(crate) async fn chat_completion(
 
         let finish_reason = map_stop_reason(
             &final_stop_reason,
-            tool_parser.has_tool_calls(),
+            tool_parser.has_tool_calls() || native_call_count > 0,
             hit_stop_seq,
         );
 

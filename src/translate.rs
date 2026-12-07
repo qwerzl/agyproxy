@@ -429,7 +429,7 @@ pub fn prepare_chat_prompt(
     })
 }
 
-fn extract_text_only(msg: &ChatMessage) -> String {
+pub(crate) fn extract_text_only(msg: &ChatMessage) -> String {
     match &msg.content {
         Some(MessageContent::Text(s)) => s.clone(),
         Some(MessageContent::Parts(parts)) => parts
@@ -457,7 +457,7 @@ fn push_text(blocks: &mut Vec<AcpContentBlock>, s: &str) {
     }
 }
 
-fn append_message_blocks(
+pub(crate) fn append_message_blocks(
     msg: &ChatMessage,
     blocks: &mut Vec<AcpContentBlock>,
 ) -> Result<(), ApiError> {

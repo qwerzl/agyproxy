@@ -91,6 +91,89 @@ pub struct AccountPool {
 }
 
 impl AccountPool {
+    pub fn request_timeout(&self) -> Duration {
+        self.request_timeout.unwrap_or(Duration::from_secs(600))
+    }
+
+    pub async fn open_client_session(
+        &self,
+        model: &str,
+        system: Option<String>,
+        mcp: serde_json::Value,
+    ) -> Result<(crate::acp::AcpClientSession, String), ApiError> {
+        let partner = is_partner_model(model);
+        let mut last_error = None;
+        for account in &self.accounts {
+            if account
+                .cooldowns
+                .lock()
+                .unwrap()
+                .get(&partner)
+                .is_some_and(|at| at.elapsed() < RETRY_INTERVAL)
+            {
+                continue;
+            }
+            let catalog = match account.catalog().await {
+                Ok(catalog) => catalog,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if !catalog
+                .available_models
+                .iter()
+                .any(|m| m.model_id.eq_ignore_ascii_case(model))
+            {
+                continue;
+            }
+            if self.accounts.len() > 1 {
+                match account.quota.get(false).await {
+                    Ok(quota) if quota_available(&quota, partner) == Some(true) => {}
+                    Ok(_) => continue,
+                    Err(error) => {
+                        last_error = Some(error);
+                        continue;
+                    }
+                }
+            }
+            let session = account
+                .pool
+                .open_client_session(model, system, mcp, self.concurrency.clone())
+                .await?;
+            self.last_accounts
+                .lock()
+                .unwrap()
+                .insert(model.to_string(), account.name.clone());
+            info!(account = %account.name, model, "Opened native client conversation");
+            return Ok((session, account.name.clone()));
+        }
+        Err(last_error.unwrap_or_else(|| {
+            ApiError::overloaded(format!("No account has available quota for {model}"))
+        }))
+    }
+
+    pub async fn report_native_error(&self, account_name: &str, model: &str, error: &ApiError) {
+        if let Some(account) = self.accounts.iter().find(|a| a.name == account_name) {
+            if error.code == Some("antigravity_account_disabled") {
+                *account.disabled_reason.lock().unwrap() = Some(error.message.clone());
+                warn!(
+                    account = account_name,
+                    "Antigravity account disabled by provider"
+                );
+            } else if error.status == StatusCode::TOO_MANY_REQUESTS
+                && error.code != Some("proxy_concurrency_limit")
+            {
+                account
+                    .cooldowns
+                    .lock()
+                    .unwrap()
+                    .insert(is_partner_model(model), Instant::now());
+                account.quota.invalidate().await;
+            }
+        }
+    }
+
     pub async fn load(args: &ServeArgs) -> Result<Arc<Self>, String> {
         let configs = match &args.accounts_file {
             Some(path) => {

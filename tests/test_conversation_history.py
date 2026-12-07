@@ -19,16 +19,18 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
     fake = root / 'agy'
     fake.write_text('#!' + sys.executable + '\n' + (Path(__file__).parent / 'fixtures/fake_agy.py').read_text())
     fake.chmod(0o700)
-    (root / 'config.json').write_text(json.dumps({'quota': [[1, 1], [1, 1]], 'capture': True, 'behavior': 'conversation'}))
+    (root / 'config.json').write_text(json.dumps({'quota': [[1, 1], [1, 1]], 'capture': True, 'behavior': 'native'}))
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
         port = sock.getsockname()[1]
     with (root / 'server.log').open('w') as log:
         process = subprocess.Popen([binary, '--bind', f'127.0.0.1:{port}', '--agy-bin', str(fake), '--runtime-dir', str(root / 'workspace')], stdout=log, stderr=log)
         try:
-            def request(endpoint, body):
+            def request(endpoint, body, api_key=None):
                 conn = http.client.HTTPConnection('127.0.0.1', port, timeout=10)
-                conn.request('POST', endpoint, json.dumps(body), {'Content-Type': 'application/json'})
+                headers = {'Content-Type': 'application/json'}
+                if api_key: headers['Authorization'] = 'Bearer ' + api_key
+                conn.request('POST', endpoint, json.dumps(body), headers)
                 response = conn.getresponse()
                 status, data = response.status, response.read().decode()
                 conn.close()
@@ -58,18 +60,23 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                     call = result['choices'][0]['message']['tool_calls'][0]
                     assert result['choices'][0]['finish_reason'] == 'tool_calls'
                 output = 'BEGIN_TOOL_RESULT_SENTINEL\n' + 'large fixture content\n' * 10000 + 'END_TOOL_RESULT_SENTINEL'
-                messages += [{'role': 'assistant', 'content': 'Opening the file.', 'tool_calls': [call]},
+                messages += [{'role': 'assistant', 'content': None, 'tool_calls': [call]},
                              {'role': 'tool', 'tool_call_id': call['id'], 'content': output}]
                 status, continued = request('/v1/chat/completions', body)
                 assert status == 200, continued
                 assert 'History received; task complete.' in continued, continued
                 captured = [json.loads(line) for line in (root / 'captured.jsonl').read_text().splitlines()]
                 prompt = [entry for entry in captured if entry['method'] == 'session/prompt'][-1]
-                text = '\n'.join(block.get('text', '') for block in prompt['params']['prompt'])
-                for expected in ['Read fixture.md and finish the task.', 'Opening the file.', call['id'], 'read_note', output]:
-                    assert expected in text, 'Lost conversation history in ACP translation'
-                assert '<conversation_history>' in text
-                assert 'Latest tool result' in text
+                assert len(prompt['params']['prompt']) == 1
+                assert prompt['params']['prompt'][0]['text'] == messages[0]['content']
+                results = [json.loads(line) for line in (root / 'native-results.jsonl').read_text().splitlines()]
+                import hashlib
+                assert results[-1]['sha256'] == hashlib.sha256(output.encode()).hexdigest()
+                assert results[-1]['session'] == prompt['params']['sessionId']
+                messages.append({'role':'assistant','content':'History received; task complete.'})
+                messages.append({'role':'user','content':'Continue without reading again.'})
+                status, followed = request('/v1/chat/completions', body)
+                assert status == 200 and 'Native follow-up received.' in followed, followed
             for stream in (False, True):
                 inputs = [{'role': 'user', 'content': 'PARALLEL_TOOL_TEST: read both notes.'}]
                 body = {'model': 'gemini-test', 'input': inputs, 'stream': stream,
@@ -95,6 +102,12 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                 for index, call in enumerate(calls):
                     inputs.append({'type': 'function_call_output', 'call_id': call['call_id'],
                                    'output': f'TOOL_RESULT_SENTINEL_{index}\n' + 'file content\n' * 10000})
+                if not stream:
+                    status, denied = request('/v1/responses', body, api_key='another-client')
+                    assert status == 400 and 'native_history_unavailable' in denied, denied
+                    for mutated in (inputs[:-1], inputs + [inputs[-1]], [{**inputs[0], 'content':'changed history'}] + inputs[1:]):
+                        status, denied = request('/v1/responses', {**body,'input':mutated})
+                        assert status == 400, denied
                 status, data = request('/v1/responses', body)
                 assert status == 200, data
                 response = events(data)[-1]['response'] if stream else json.loads(data)
@@ -102,14 +115,13 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                 assert all(item['type'] != 'function_call' for item in response['output'])
                 captured = [json.loads(line) for line in (root / 'captured.jsonl').read_text().splitlines()]
                 prompt = [entry for entry in captured if entry['method'] == 'session/prompt'][-1]
-                text = json.dumps(prompt['params']['prompt'])
-                for call in calls:
-                    assert call['call_id'] in text and call['name'] in text
-                assert 'TOOL_RESULT_SENTINEL_0' in text and 'TOOL_RESULT_SENTINEL_1' in text
-                session = [entry for entry in captured if entry['method'] == 'session/new'][-1]
-                system = session['params']['_meta']['antigravity']['systemPrompt']['append']
-                assert 'Available Functions' in system and 'read_note' in system and 'read_other' in system
-                assert 'role=\\"tool\\"' in text
+                assert 'PARALLEL_TOOL_TEST' in json.dumps(prompt['params']['prompt'])
+                assert 'TOOL_RESULT_SENTINEL' not in json.dumps(prompt['params']['prompt'])
+                results = [json.loads(line) for line in (root / 'native-results.jsonl').read_text().splitlines()]
+                assert {result['id'] for result in results[-2:]} == {call['call_id'] for call in calls}
+                assert results[-1]['session'] == results[-2]['session'] == prompt['params']['sessionId']
+                for index, result in enumerate(results[-2:]):
+                    assert result['sha256'] == hashlib.sha256((f'TOOL_RESULT_SENTINEL_{index}\n' + 'file content\n' * 10000).encode()).hexdigest()
             if OpenAI is not None:
                 from openai import DefaultHttpxClient
                 with OpenAI(base_url=f'http://127.0.0.1:{port}/v1', api_key='fixture', max_retries=0,
@@ -122,7 +134,8 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                                 list(events_stream)
                                 response = events_stream.get_final_response()
                         else:
-                            response = client.responses.create(model='gemini-test', input=inputs, tools=tools)
+                            response = client.responses.create(model='gemini-test', input=inputs, tools=tools,
+                                tool_choice={'type':'function','name':'read_note'})
                         call = next(item for item in response.output if item.type == 'function_call')
                         inputs += [item.model_dump(exclude_unset=True) for item in response.output]
                         inputs.append({'type': 'function_call_output', 'call_id': call.call_id, 'output': 'TOOL_RESULT_SENTINEL'})
@@ -142,7 +155,7 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
                 status, error = request('/v1/responses', {'model': 'gemini-test', **unsupported})
                 assert status == 400, error
             conn = http.client.HTTPConnection('127.0.0.1', port, timeout=5)
-            conn.request('POST', '/v1/responses', json.dumps({'model': 'gemini-test', 'stream': True, 'input': 'DISCONNECT_TEST'}), {'Content-Type': 'application/json'})
+            conn.request('POST', '/v1/responses', json.dumps({'model': 'gemini-test', 'stream': True, 'input': 'DISCONNECT_TEST', 'tools':[{'type':'function','name':'read_note','parameters':{'type':'object'}}]}), {'Content-Type': 'application/json'})
             response = conn.getresponse()
             assert response.status == 200
             response.read(1)
@@ -155,8 +168,8 @@ with tempfile.TemporaryDirectory(prefix='agyproxy-history-test-') as directory:
             else:
                 raise AssertionError('Responses disconnect did not cancel the ACP session')
             assert 'TOOL_RESULT_SENTINEL' not in (root / 'server.log').read_text()
-            print('Streaming and non-streaming tool history preserved, including a 210 KB result.')
-            print('Responses flat tools, parallel calls, streamed arguments and tool results preserved through ACP.')
+            print('Native MCP continuations preserve parallel results byte-for-byte and retain the ACP session.')
+            print('Chat and Responses streaming, tool IDs, follow-up turns and host-tool denial passed.')
             print('Unsupported stored references rejected explicitly; no prompt content in logs.')
         finally:
             process.terminate()

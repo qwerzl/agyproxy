@@ -85,16 +85,7 @@ fn into_chat(req: ResponsesRequest) -> Result<ChatCompletionRequest, ApiError> {
                         messages.push(turn);
                     }
                     "reasoning" => {
-                        let summary = item
-                            .summary
-                            .iter()
-                            .filter_map(|part| part.get("text").and_then(Value::as_str))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        if !summary.is_empty() {
-                            messages
-                                .push(message("assistant", Some(MessageContent::Text(summary))));
-                        }
+                        // Native ACP retains its own reasoning, including signed provider state.
                     }
                     other => {
                         return Err(ApiError::bad_request(format!(
@@ -146,11 +137,12 @@ fn into_chat(req: ResponsesRequest) -> Result<ChatCompletionRequest, ApiError> {
 
 pub async fn endpoint(
     State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
     Json(req): Json<ResponsesRequest>,
 ) -> Result<Response, ApiError> {
     let stream = req.stream;
     // Both APIs use the same history translation, tool parser, cancellation and account routing.
-    let response = chat_completion(state, into_chat(req)?, "/v1/responses").await?;
+    let response = chat_completion(state, into_chat(req)?, "/v1/responses", headers).await?;
     if !stream {
         let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await

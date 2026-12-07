@@ -320,8 +320,6 @@ pub struct ResponsesInputItem {
     pub arguments: Option<String>,
     #[serde(default)]
     pub output: Option<Value>,
-    #[serde(default)]
-    pub summary: Vec<Value>,
 }
 
 fn default_user_role() -> String {

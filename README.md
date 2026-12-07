@@ -7,7 +7,7 @@ Instead of spoofing internal headers or reverse-engineering OAuth secrets, `agyp
 - **Tiny Rust binary** (~2 MB stripped release build, minimal pure-Rust dependencies, low memory footprint).
 - **Use your own subscription**: Supports personal Google AI subscriptions (Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator, Claude Opus 5.5, Claude Sonnet 5.5), Gemini Enterprise, Application Default Credentials (`AGY_ADC_AUTH=true`), or `GEMINI_API_KEY`.
 - **Zero cold-start per request**: Keeps warm `agy acp` worker(s) alive and multiplexes isolated ACP sessions (`session/new` -> `session/prompt` -> `session/close`) concurrently.
-- **Locked-down by default for server hosting**: Launches an isolated zero-tool agent profile (`tools: []`, `commandExecutionPolicy: off`, `--sandbox`) and denies any host tool permission callbacks, so untrusted prompts cannot touch files or run commands on your server.
+- **Locked-down by default for server hosting**: An isolated agent profile disables local tools (`tools: []`, `commandExecutionPolicy: off`, `--sandbox`). Only the authenticated, loopback client MCP bridge receives tool permissions; host file and command callbacks stay disabled.
 - **Full OpenAI API workflow**:
   - `GET /v1/models` & `GET /v1/models/{model}` (live subscription catalog + family aliases)
   - `POST /v1/chat/completions` (`stream: true` SSE & `stream: false`, multi-turn history, `reasoning_effort`, `reasoning_content`, base64 `image_url` vision, `response_format` JSON mode, `tools` / `tool_calls` function calling, `stop`, `stream_options.include_usage`, and instant upstream turn cancellation on client disconnect)
@@ -217,17 +217,36 @@ terms still apply to proxying and account rotation.
 Development tests require Python 3 for the local fake CLI/ACP fixture. They do
 not call Google or consume subscription quota.
 
-Both API endpoints are stateless. For Responses, send the complete `input`
-history, including earlier response `output` items and `function_call_output`
-items with their original `call_id`. `previous_response_id` and stored item
-references return an explicit error because the proxy does not store conversations.
-Client-executed function tools are supported; OpenAI-hosted built-in tools are not.
+For Responses, send the complete `input` history, including earlier response
+`output` items and `function_call_output` items with their original `call_id`.
+Client functions use a native MCP batch call while the original ACP prompt stays
+open. Returning the client results completes that native call, so the CLI retains
+real tool history and reasoning. Earlier tool events are never replayed as XML or
+plain assistant/user messages. Large results remain available through a private
+paginated MCP reader instead of relying on the CLI's truncated output preview.
+
+Tool conversations are stateful and isolated by API key, model, instructions,
+function definitions, and an exact history fingerprint. Keep those settings stable
+and use the same proxy process. Sessions expire after one idle hour or a restart.
+Old chats created by the earlier text adapter cannot be imported. Missing or
+changed history returns `native_history_unavailable`; start a new chat. A native
+conversation stays on its original Google account. Quota failure ends that turn;
+new conversations can select the next available account. Native history cannot
+be transferred between accounts through ACP, so no tool request is replayed.
+
+Limits are 32 retained conversations, 32 MiB of tool results per conversation,
+and 256 MiB of results across the process. Pending native turns use the global
+concurrency allowance. `stop` sequences, `previous_response_id`, stored item
+references, and OpenAI-hosted built-in tools are not supported for this path.
 
 Each request logs a `Prepared conversation for ACP` summary with its response ID,
 resolved model, tool-definition count, message/tool counts, unmatched tool-result
 count, and incoming/prepared text sizes. These summaries contain no prompt text,
 function arguments, file contents or API keys. Compare consecutive summaries to
-check whether history reached the proxy and how much was forwarded to ACP.
+check whether history reached the proxy. For native tool requests, use the
+`Continuing native ACP conversation` entry to verify the same session ID and
+the counts of retained events, new events, and pending calls. Native sessions
+use the CLI's `--process-per-session` mode to isolate concurrent MCP state.
 
 ```sh
 cargo build --locked
