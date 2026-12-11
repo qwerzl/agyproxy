@@ -67,6 +67,20 @@ def native_prompt(request):
                 emit({'jsonrpc':'2.0','id':permission_id,'method':'session/request_permission','params':{'sessionId':target,'toolCall':{'name':name},'options':[{'kind':'allow_once','optionId':'allow'}]}})
                 answer = wait.get(timeout=5)
                 assert answer['result']['outcome']['outcome'] == expected, answer
+            for target, server, tool, expected in [
+                (sid,'client','call_tools','selected'),
+                (sid,'client','read_result','selected'),
+                (sid,'other','call_tools','cancelled'),
+                (sid,'client','run_command','cancelled'),
+                ('foreign-session','client','call_tools','cancelled'),
+            ]:
+                permission_id = sid + target + server + tool
+                wait = permissions[permission_id] = queue.Queue()
+                emit({'jsonrpc':'2.0','id':permission_id,'method':'session/request_permission','params':{
+                    'sessionId':target,'toolCall':{'name':'call_mcp_tool','args':{'ServerName':server,'ToolName':tool}},
+                    'options':[{'kind':'allow_once','optionId':'allow'}]}})
+                answer = wait.get(timeout=5)
+                assert answer['result']['outcome']['outcome'] == expected, answer
             names = ['read_note','read_other'] if 'PARALLEL_TOOL_TEST' in prompt else ['read_note']
             dbdir = Path.home()/'.gemini/antigravity-cli/conversations'
             dbdir.mkdir(parents=True, exist_ok=True)
@@ -141,8 +155,6 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'agentInfo': {'version': 'test'}}
     elif method == 'session/new':
-        if request['params'].get('mcpServers'):
-            assert request['params']['_meta']['antigravity']['forceAllToolsEager'] is True
         next_session += 1
         sessions[f'test-{next_session}'] = {'mcp':next(iter(request['params'].get('mcpServers',[])),None)}
         result = {'sessionId': f'test-{next_session}', 'models': {

@@ -377,10 +377,22 @@ impl AcpWorker {
                         .pointer("/params/sessionId")
                         .and_then(Value::as_str)
                         .is_some_and(|id| self.client_sessions.lock().unwrap().contains(id))
-                        && matches!(
-                            msg.pointer("/params/toolCall/name").and_then(Value::as_str),
-                            Some("mcp_client_call_tools" | "mcp_client_read_result")
-                        );
+                        && match msg.pointer("/params/toolCall/name").and_then(Value::as_str) {
+                            Some("mcp_client_call_tools" | "mcp_client_read_result") => true,
+                            // CLI 1.5.26+ dispatches lazy MCP tools through this
+                            // shared name. Authorize only this session's bridge.
+                            Some("call_mcp_tool") => {
+                                msg.pointer("/params/toolCall/args/ServerName")
+                                    .and_then(Value::as_str)
+                                    == Some("client")
+                                    && matches!(
+                                        msg.pointer("/params/toolCall/args/ToolName")
+                                            .and_then(Value::as_str),
+                                        Some("call_tools" | "read_result")
+                                    )
+                            }
+                            _ => false,
+                        };
                     if enable_agent_tools || client_tool {
                         let allow_option = msg
                             .pointer("/params/options")
@@ -669,12 +681,9 @@ impl AcpPool {
         concurrency: Arc<Semaphore>,
     ) -> Result<AcpClientSession, ApiError> {
         let worker = self.acquire_worker().await?;
-        // The bridge profile exposes its two named MCP tools directly. CLI
-        // 1.5.26+ otherwise replaces them with lazy discovery tools.
-        let mut params = json!({"cwd":self.workspace_dir, "mcpServers":[mcp],
-            "_meta":{"antigravity":{"forceAllToolsEager":true}}});
+        let mut params = json!({"cwd":self.workspace_dir, "mcpServers":[mcp]});
         if let Some(system) = system {
-            params["_meta"]["antigravity"]["systemPrompt"] = json!({"append":system});
+            params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":system}}});
         }
         let result = tokio::time::timeout(
             Duration::from_secs(30),
