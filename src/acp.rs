@@ -669,9 +669,12 @@ impl AcpPool {
         concurrency: Arc<Semaphore>,
     ) -> Result<AcpClientSession, ApiError> {
         let worker = self.acquire_worker().await?;
-        let mut params = json!({"cwd":self.workspace_dir, "mcpServers":[mcp]});
+        // The bridge profile exposes its two named MCP tools directly. CLI
+        // 1.5.26+ otherwise replaces them with lazy discovery tools.
+        let mut params = json!({"cwd":self.workspace_dir, "mcpServers":[mcp],
+            "_meta":{"antigravity":{"forceAllToolsEager":true}}});
         if let Some(system) = system {
-            params["_meta"] = json!({"antigravity":{"systemPrompt":{"append":system}}});
+            params["_meta"]["antigravity"]["systemPrompt"] = json!({"append":system});
         }
         let result = tokio::time::timeout(
             Duration::from_secs(30),

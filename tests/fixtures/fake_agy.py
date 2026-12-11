@@ -141,6 +141,8 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'agentInfo': {'version': 'test'}}
     elif method == 'session/new':
+        if request['params'].get('mcpServers'):
+            assert request['params']['_meta']['antigravity']['forceAllToolsEager'] is True
         next_session += 1
         sessions[f'test-{next_session}'] = {'mcp':next(iter(request['params'].get('mcpServers',[])),None)}
         result = {'sessionId': f'test-{next_session}', 'models': {
